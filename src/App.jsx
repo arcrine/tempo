@@ -197,7 +197,7 @@ function App() {
       
       const initialTrackData = {};
       songItems.forEach(track => { 
-        initialTrackData[track.id] = { score: 5.0, excluded: false, underrated: false, nowPlaying: false, name: track.name, thought: "" }; 
+        initialTrackData[track.id] = { score: 5.0, excluded: false, best: false, underrated: false, nowPlaying: false, name: track.name, thought: "" }; 
       });
       setTrackData(initialTrackData);
       setAppPhase("listen");
@@ -397,7 +397,7 @@ function App() {
     if (!track) return "";
     let icons = "";
     if (trackData[trackId]?.underrated) icons += "🌟 ";
-    if (track.rank === 1) icons += "👑 ";
+    if (trackData[trackId]?.best || track.rank === 1) icons += "👑 ";
     if (trackData[trackId]?.nowPlaying) icons += "🎶 ";
     if (track.rank === rankedTracks.length) icons += "💔 ";
     return icons.trim();

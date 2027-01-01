@@ -699,6 +699,7 @@ export default function ListeningRoom({
                     <div className="lr-track-name">{track.name}</div>
                     <div className="lr-track-sub">
                       <span>{formatTime((track.duration_ms || 0) / 1000)}</span>
+                      {td.best && <span title="Best">👑</span>}
                       {td.underrated && <span title="Underrated">🌟</span>}
                       {td.nowPlaying && <span title="Now Playing">🎶</span>}
                       {td.thought && <span className="lr-track-has-note">• note</span>}
@@ -1060,6 +1061,13 @@ export default function ListeningRoom({
               <div className="lr-tags-row">
                 <button
                   type="button"
+                  onClick={() => toggleTrackProperty(activeTrack.id, 'best')}
+                  className={`lr-tag-btn ${activeMeta.best ? 'is-on' : ''}`}
+                >
+                  <span>👑</span> Best
+                </button>
+                <button
+                  type="button"
                   onClick={() => toggleTrackProperty(activeTrack.id, 'underrated')}
                   className={`lr-tag-btn ${activeMeta.underrated ? 'is-on' : ''}`}
                 >
@@ -1070,7 +1078,7 @@ export default function ListeningRoom({
                   onClick={() => toggleTrackProperty(activeTrack.id, 'nowPlaying')}
                   className={`lr-tag-btn ${activeMeta.nowPlaying ? 'is-on' : ''}`}
                 >
-                  <span>🎶</span> Fav
+                  <span>🎶</span> Now Playing
                 </button>
                 <button
                   type="button"
