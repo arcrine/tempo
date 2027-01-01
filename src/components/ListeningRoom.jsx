@@ -354,7 +354,7 @@ export default function ListeningRoom({
       if (!track) return;
       const audio = audioRef.current;
 
-      if (playingTrackId === track.id && audio && cachedAudio[track.id]) {
+      if (playingTrackId === track.id && audio && (cachedAudio[track.id] || (!ytdlpStatus.available && track.preview_url))) {
         if (isPlaying) {
           audio.pause();
           setIsPlaying(false);
@@ -377,12 +377,18 @@ export default function ListeningRoom({
         return;
       }
 
+      // On mobile (where yt-dlp isn't available), seamlessly play the iTunes preview!
+      if (!ytdlpStatus.available && track.preview_url) {
+        loadAndPlay(track.id, track.preview_url);
+        return;
+      }
+
       if (ytdlpStatus.available) {
         await downloadTrack(track, { autoPlayAfter: true });
       } else {
         setDownloadErrors((prev) => ({
           ...prev,
-          [track.id]: 'yt-dlp not detected. Use Audio Options to upload a local file.',
+          [track.id]: 'No preview available for this track. Attach a local file in Audio Options.',
         }));
       }
     },
@@ -484,12 +490,14 @@ export default function ListeningRoom({
   const activeTrack = tracks[activeTrackIndex];
   const activeMeta = activeTrack ? trackData[activeTrack.id] || {} : {};
   const activeCache = activeTrack ? cachedAudio[activeTrack.id] : null;
+  const activeHasPreview = !ytdlpStatus.available && Boolean(activeTrack?.preview_url);
   const activeDownloading = activeTrack ? !!downloadingIds[activeTrack.id] : false;
   const activeError = activeTrack ? downloadErrors[activeTrack.id] : null;
   const activeTier = getScoreTier(activeMeta.score ?? 5, activeMeta.excluded);
 
   const playingTrack = tracks.find((t) => t.id === playingTrackId) || activeTrack;
-  const cachedCount = tracks.filter((t) => !!cachedAudio[t.id]).length;
+  const cachedCount = tracks.filter((t) => !!cachedAudio[t.id] || (!ytdlpStatus.available && !!t.preview_url)).length;
+  const isMobilePlatform = ytdlpStatus.platform === 'mobile';
   const downloadingCount = Object.keys(downloadingIds).length;
   const isAnyDownloading = downloadingCount > 0;
   const cacheProgressPct = tracks.length > 0 ? Math.round((cachedCount / tracks.length) * 100) : 0;
@@ -627,9 +635,9 @@ export default function ListeningRoom({
               />
             </div>
 
-            {ytdlpStatus.checked && !ytdlpStatus.available && (
+            {ytdlpStatus.checked && !ytdlpStatus.available && !isMobilePlatform && (
               <div className="lr-warning-banner">
-                `yt-dlp` wasn&apos;t found on PATH. Attach local audio files per track in Audio Options.
+                `yt-dlp` wasn&apos;t found on PATH. Playing 30s previews or local files.
               </div>
             )}
           </div>
@@ -814,7 +822,7 @@ export default function ListeningRoom({
                 <div className="lr-mobile-time-row">
                   <span>{formatTime(currentTime)}</span>
                   <span className="lr-mobile-state-text">
-                    {activeDownloading ? 'Fetching audio…' : activeError ? 'Error' : activeCache ? 'Ready' : ''}
+                    {activeDownloading ? 'Fetching audio…' : activeError ? 'Error' : activeCache ? 'Ready' : activeHasPreview ? '30s preview' : ''}
                   </span>
                   <span>{formatTime(duration || (activeTrack?.duration_ms || 0) / 1000)}</span>
                 </div>
@@ -881,8 +889,15 @@ export default function ListeningRoom({
                     </span>
                   ) : activeError ? (
                     <span className="lr-source-error">{activeError}</span>
+                  ) : !ytdlpStatus.available && activeTrack.preview_url ? (
+                    <span className="lr-source-text">
+                      <span className="lr-source-badge">PREVIEW</span>
+                      <span className="lr-source-title">30s preview ready (or upload a local file)</span>
+                    </span>
                   ) : (
-                    <span className="lr-source-text is-muted">Queued automatically — press Play anytime</span>
+                    <span className="lr-source-text is-muted">
+                      {isMobilePlatform ? 'Attach a local file in Options' : 'Queued automatically — press Play anytime'}
+                    </span>
                   )}
                 </div>
 

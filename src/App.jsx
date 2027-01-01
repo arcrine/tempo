@@ -429,10 +429,13 @@ function App() {
     try {
       const dataUrl = await captureCurrentCanvas();
       const safeName = (selectedAlbum.name || 'album').replace(/[<>:"/\\|?*]+/g, '').trim();
-      await saveExportPngs([{ filename: `${safeName}-Slide${currentSlideLabel}.png`, dataUrl }]);
+      const res = await saveExportPngs([{ filename: `${safeName}-Slide${currentSlideLabel}.png`, dataUrl }]);
+      if (res?.saved > 0 && res.folder) {
+        alert(`Saved slide to:\n${res.folder}`);
+      }
     } catch (err) {
       console.error('Export failed!', err);
-      alert('Export failed. Check console.');
+      alert(`Export failed: ${err?.message || String(err)}`);
     }
   };
 
@@ -462,7 +465,7 @@ function App() {
       }
     } catch (err) {
       console.error('Export all failed!', err);
-      alert('Export all failed. Check console.');
+      alert(`Export all failed: ${err?.message || String(err)}`);
     } finally {
       setActiveSlide(originalSlide);
       setIsExportingAll(false);

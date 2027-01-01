@@ -118,15 +118,49 @@ export async function clearAlbumAudioCache(albumId) {
   await fetch(`/api/album-cache/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
 }
 
+function isMobileDevice() {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+}
+
+async function dataUrlToFile(dataUrl, filename) {
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  return new File([blob], filename, { type: 'image/png' });
+}
+
 /**
  * Saves an array of { filename, dataUrl } PNGs.
- * In Tauri: prompts once for a folder and writes every PNG directly.
- * In browser: triggers sequential downloads.
+ * Desktop Tauri: prompts once for a folder and writes every PNG directly.
+ * Mobile Tauri: tries native Share sheet, falling back to saving directly to app Downloads/Data dir.
+ * Browser: tries Share sheet on mobile, or sequential downloads on desktop.
  */
 export async function saveExportPngs(files) {
   if (!files || files.length === 0) return { saved: 0 };
 
   if (isTauriApp()) {
+    const payload = files.map((f) => ({
+      filename: f.filename,
+      base64: f.dataUrl.split(',')[1] || '',
+    }));
+
+    // On Android/iOS, directory picker isn't supported — use native Save/Share or direct Rust save!
+    if (isMobileDevice()) {
+      try {
+        const shareFiles = await Promise.all(files.map((f) => dataUrlToFile(f.dataUrl, f.filename)));
+        if (navigator.canShare && navigator.canShare({ files: shareFiles })) {
+          await navigator.share({ files: shareFiles, title: 'tempo slides' });
+          return { saved: files.length, shared: true };
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') return { cancelled: true, saved: 0 };
+        // Fall through to direct Rust save
+      }
+
+      const result = await invoke('save_export_pngs_mobile', { files: payload });
+      return { saved: result.saved, folder: result.folder };
+    }
+
     const { open } = await import('@tauri-apps/plugin-dialog');
     const dir = await open({
       directory: true,
@@ -136,10 +170,6 @@ export async function saveExportPngs(files) {
     if (!dir || Array.isArray(dir)) {
       return { cancelled: true, saved: 0 };
     }
-    const payload = files.map((f) => ({
-      filename: f.filename,
-      base64: f.dataUrl.split(',')[1] || '',
-    }));
     const count = await invoke('save_export_pngs', { folder: dir, files: payload });
     return { saved: count, folder: dir };
   }

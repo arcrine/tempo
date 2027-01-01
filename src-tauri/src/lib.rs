@@ -530,6 +530,13 @@ fn clear_album_cache(app: AppHandle, album_id: String) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileExportResult {
+    pub saved: usize,
+    pub folder: String,
+}
+
 #[tauri::command]
 fn save_export_pngs(folder: String, files: Vec<ExportFileInput>) -> Result<usize, String> {
     let target = PathBuf::from(&folder);
@@ -547,6 +554,22 @@ fn save_export_pngs(folder: String, files: Vec<ExportFileInput>) -> Result<usize
     Ok(saved)
 }
 
+#[tauri::command]
+fn save_export_pngs_mobile(app: AppHandle, files: Vec<ExportFileInput>) -> Result<MobileExportResult, String> {
+    let base = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().document_dir())
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| format!("Could not resolve export folder: {e}"))?;
+    let target = base.join("tempo");
+    let saved = save_export_pngs(target.to_string_lossy().to_string(), files)?;
+    Ok(MobileExportResult {
+        saved,
+        folder: target.to_string_lossy().to_string(),
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -558,6 +581,7 @@ pub fn run() {
             save_local_track,
             clear_album_cache,
             save_export_pngs,
+            save_export_pngs_mobile,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tempo");
