@@ -944,9 +944,13 @@ function App() {
                       </linearGradient>
                     </defs>
                     <text
-                      x="50%"
-                      y="50%"
+                      x="500"
+                      y="200"
                       className="svg-text-score"
+                      fontSize="240"
+                      fontWeight="900"
+                      fontStyle="italic"
+                      fontFamily={activeFontFamily}
                       fill="url(#score-gradient)"
                       stroke="#ffffff"
                       strokeWidth="16"
