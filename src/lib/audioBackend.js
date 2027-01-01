@@ -6,10 +6,26 @@ export function isTauriApp() {
 
 function hydrateTauriTrack(track) {
   if (!track) return track;
+  if (track.streamUrl && !track.url) {
+    return { ...track, url: track.streamUrl };
+  }
   if (track.filePath && !track.url) {
     return { ...track, url: convertFileSrc(track.filePath) };
   }
   return track;
+}
+
+export async function resolveMobileStream(payload) {
+  if (!isTauriApp()) {
+    throw new Error('Mobile stream resolver is only available inside the app.');
+  }
+  const result = await invoke('resolve_mobile_stream', {
+    artist: payload.artist || '',
+    title: payload.title || '',
+    durationMs: payload.durationMs || 0,
+    customUrl: payload.customUrl || null,
+  });
+  return hydrateTauriTrack(result);
 }
 
 export async function getYtDlpStatus() {

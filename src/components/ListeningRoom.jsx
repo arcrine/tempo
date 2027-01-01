@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import LyricsView from './LyricsView';
 import {
+  isTauriApp,
   getYtDlpStatus,
   getAlbumCache,
   downloadTrackAudio,
+  resolveMobileStream,
   uploadLocalTrackAudio,
 } from '../lib/audioBackend';
 
@@ -241,6 +243,10 @@ export default function ListeningRoom({
       });
   }, []);
 
+  const isMobilePlatform =
+    ytdlpStatus.platform === 'mobile' ||
+    (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
+
   const downloadTrack = useCallback(
     async (track, { customUrl = null, force = false, autoPlayAfter = false } = {}) => {
       if (!track) return null;
@@ -263,16 +269,24 @@ export default function ListeningRoom({
       });
 
       try {
-        const data = await downloadTrackAudio({
-          albumId,
-          trackId,
-          artist: artistName,
-          album: selectedAlbum.name,
-          title: track.name,
-          durationMs: track.duration_ms,
-          customUrl: customUrl || null,
-          force,
-        });
+        const useMobileStream = isTauriApp() && !ytdlpStatus.available;
+        const data = useMobileStream
+          ? await resolveMobileStream({
+              artist: artistName,
+              title: track.name,
+              durationMs: track.duration_ms,
+              customUrl: customUrl || null,
+            })
+          : await downloadTrackAudio({
+              albumId,
+              trackId,
+              artist: artistName,
+              album: selectedAlbum.name,
+              title: track.name,
+              durationMs: track.duration_ms,
+              customUrl: customUrl || null,
+              force,
+            });
 
         setCachedAudio((prev) => ({ ...prev, [trackId]: data }));
 
@@ -282,6 +296,16 @@ export default function ListeningRoom({
         }
         return data;
       } catch (err) {
+        // Fallback to 30s preview if mobile full-stream lookup fails and no customUrl was requested
+        if (isTauriApp() && !customUrl && track.preview_url) {
+          const fallback = { url: track.preview_url, sourceType: 'preview', videoTitle: '30s preview (stream unavailable)' };
+          setCachedAudio((prev) => ({ ...prev, [trackId]: fallback }));
+          if (pendingAutoPlayRef.current === trackId) {
+            pendingAutoPlayRef.current = null;
+            loadAndPlay(trackId, track.preview_url);
+          }
+          return fallback;
+        }
         setDownloadErrors((prev) => ({ ...prev, [trackId]: err.message || 'Download failed' }));
         if (pendingAutoPlayRef.current === trackId) {
           pendingAutoPlayRef.current = null;
@@ -296,12 +320,13 @@ export default function ListeningRoom({
         });
       }
     },
-    [albumId, artistName, selectedAlbum.name, setCachedAudio, loadAndPlay]
+    [albumId, artistName, selectedAlbum.name, setCachedAudio, loadAndPlay, ytdlpStatus.available]
   );
 
-  // Automatically prefetch current track + next 2 queued tracks in the background
+  // Automatically prefetch current track + next 2 queued tracks in the background (desktop yt-dlp & mobile stream resolver)
   useEffect(() => {
-    if (!cacheLoaded || !ytdlpStatus.available || tracks.length === 0) return;
+    const canFetch = ytdlpStatus.available || isTauriApp();
+    if (!cacheLoaded || !ytdlpStatus.checked || !canFetch || tracks.length === 0) return;
 
     const anchorId = playingTrackId || selectedTrackId || tracks[0].id;
     const anchorIdx = Math.max(
@@ -331,7 +356,7 @@ export default function ListeningRoom({
     return () => {
       cancelled = true;
     };
-  }, [cacheLoaded, ytdlpStatus.available, playingTrackId, selectedTrackId, tracks, trackData, downloadErrors, downloadTrack]);
+  }, [cacheLoaded, ytdlpStatus.checked, ytdlpStatus.available, playingTrackId, selectedTrackId, tracks, trackData, downloadErrors, downloadTrack]);
 
   const stopPlayback = useCallback(() => {
     const audio = audioRef.current;
@@ -365,7 +390,7 @@ export default function ListeningRoom({
         return;
       }
 
-      // Stop previous track cleanly before loading or downloading the next one
+      // Stop previous track cleanly before loading or fetching the next one
       if (playingTrackId && playingTrackId !== track.id) {
         stopPlayback();
       }
@@ -377,14 +402,11 @@ export default function ListeningRoom({
         return;
       }
 
-      // On mobile (where yt-dlp isn't available), seamlessly play the iTunes preview!
-      if (!ytdlpStatus.available && track.preview_url) {
-        loadAndPlay(track.id, track.preview_url);
-        return;
-      }
-
-      if (ytdlpStatus.available) {
+      // Desktop yt-dlp OR mobile full-length Rust stream resolver (InnerTube + Piped fallback)
+      if (ytdlpStatus.available || isTauriApp()) {
         await downloadTrack(track, { autoPlayAfter: true });
+      } else if (track.preview_url) {
+        loadAndPlay(track.id, track.preview_url);
       } else {
         setDownloadErrors((prev) => ({
           ...prev,
@@ -496,10 +518,7 @@ export default function ListeningRoom({
   const activeTier = getScoreTier(activeMeta.score ?? 5, activeMeta.excluded);
 
   const playingTrack = tracks.find((t) => t.id === playingTrackId) || activeTrack;
-  const cachedCount = tracks.filter((t) => !!cachedAudio[t.id] || (!ytdlpStatus.available && !!t.preview_url)).length;
-  const isMobilePlatform =
-    ytdlpStatus.platform === 'mobile' ||
-    (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
+  const cachedCount = tracks.filter((t) => !!cachedAudio[t.id]).length;
   const downloadingCount = Object.keys(downloadingIds).length;
   const isAnyDownloading = downloadingCount > 0;
   const cacheProgressPct = tracks.length > 0 ? Math.round((cachedCount / tracks.length) * 100) : 0;
@@ -885,20 +904,24 @@ export default function ListeningRoom({
                           ? 'LOCAL'
                           : activeCache.sourceType === 'custom'
                             ? 'CUSTOM'
-                            : 'READY'}
+                            : activeCache.sourceType === 'stream'
+                              ? 'STREAM'
+                              : activeCache.sourceType === 'preview'
+                                ? 'PREVIEW'
+                                : 'READY'}
                       </span>
                       <span className="lr-source-title">{activeCache.videoTitle || 'Cached & ready to play'}</span>
                     </span>
                   ) : activeError ? (
                     <span className="lr-source-error">{activeError}</span>
-                  ) : !ytdlpStatus.available && activeTrack.preview_url ? (
+                  ) : !ytdlpStatus.available && !isTauriApp() && activeTrack.preview_url ? (
                     <span className="lr-source-text">
                       <span className="lr-source-badge">PREVIEW</span>
                       <span className="lr-source-title">30s preview ready (or upload a local file)</span>
                     </span>
                   ) : (
                     <span className="lr-source-text is-muted">
-                      {isMobilePlatform ? 'Attach a local file in Options' : 'Queued automatically — press Play anytime'}
+                      {isTauriApp() ? 'Queued — press Play to stream' : 'Attach a local file in Options'}
                     </span>
                   )}
                 </div>

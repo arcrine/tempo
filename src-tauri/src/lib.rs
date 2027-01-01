@@ -23,6 +23,8 @@ pub struct TrackCacheInfo {
     #[serde(default)]
     pub file_path: String,
     #[serde(default)]
+    pub stream_url: String,
+    #[serde(default)]
     pub source_type: String,
     #[serde(default)]
     pub source_url: String,
@@ -85,6 +87,7 @@ fn write_meta(dir: &Path, meta: &HashMap<String, TrackCacheInfo>) -> Result<(), 
     fs::write(dir.join("meta.json"), raw).map_err(|e| e.to_string())
 }
 
+#[cfg(not(mobile))]
 fn find_track_file(dir: &Path, track_id: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -258,6 +261,387 @@ fn get_album_cache(app: AppHandle, album_id: String) -> Result<HashMap<String, T
         }
     }
     Ok(out)
+}
+
+fn extract_youtube_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() == 11 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Some(s.to_string());
+    }
+    if let Some(idx) = s.find("v=") {
+        let rest = &s[idx + 2..];
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if id.len() == 11 {
+            return Some(id);
+        }
+    }
+    for marker in ["youtu.be/", "/embed/", "/shorts/", "/live/"] {
+        if let Some(idx) = s.find(marker) {
+            let rest = &s[idx + marker.len()..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if id.len() == 11 {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn parse_duration_text(text: &str) -> Option<u64> {
+    let parts: Vec<u64> = text
+        .trim()
+        .split(':')
+        .filter_map(|p| p.parse::<u64>().ok())
+        .collect();
+    match parts.as_slice() {
+        [m, s] => Some(m * 60 + s),
+        [h, m, s] => Some(h * 3600 + m * 60 + s),
+        _ => None,
+    }
+}
+
+fn score_video_candidate(title: &str, channel: &str, cand_sec: Option<u64>, artist: &str, track_title: &str, expected_sec: u64) -> i64 {
+    let t_low = title.to_ascii_lowercase();
+    let c_low = channel.to_ascii_lowercase();
+    let a_low = artist.to_ascii_lowercase();
+    let q_low = track_title.to_ascii_lowercase();
+    let mut score = 0i64;
+
+    if c_low.contains("- topic") {
+        score += 45;
+    } else if !a_low.is_empty() && c_low.contains(&a_low) {
+        score += 22;
+    }
+    if !q_low.is_empty() && t_low.contains(&q_low) {
+        score += 35;
+    }
+    if !a_low.is_empty() && t_low.contains(&a_low) {
+        score += 12;
+    }
+    if t_low.contains("official audio") {
+        score += 18;
+    } else if t_low.contains("audio") {
+        score += 8;
+    }
+
+    if expected_sec > 0 {
+        if let Some(sec) = cand_sec {
+            let diff = (sec as i64 - expected_sec as i64).abs();
+            if diff <= 4 {
+                score += 40;
+            } else if diff <= 12 {
+                score += 25;
+            } else if diff <= 25 {
+                score += 10;
+            } else if diff > 60 {
+                score -= 55;
+            }
+        }
+    }
+
+    for bad in ["live", "reaction", "cover", "karaoke", "instrumental", "slowed", "reverb", "nightcore", "1 hour", "loop", "sped up", "remix"] {
+        if t_low.contains(bad) && !q_low.contains(bad) && !a_low.contains(bad) {
+            score -= 35;
+        }
+    }
+    score
+}
+
+fn collect_video_renderers(val: &serde_json::Value, out: &mut Vec<(String, String, String, Option<u64>)>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer").and_then(|v| v.as_object()) {
+                if let Some(id) = vr.get("videoId").and_then(|v| v.as_str()) {
+                    let title = vr
+                        .get("title")
+                        .and_then(|t| t.get("runs"))
+                        .and_then(|r| r.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|x| x.get("text"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let channel = vr
+                        .get("ownerText")
+                        .and_then(|t| t.get("runs"))
+                        .and_then(|r| r.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|x| x.get("text"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let dur = vr
+                        .get("lengthText")
+                        .and_then(|t| t.get("simpleText"))
+                        .and_then(|s| s.as_str())
+                        .and_then(parse_duration_text);
+                    out.push((id.to_string(), title, channel, dur));
+                }
+            }
+            for v in map.values() {
+                if out.len() >= 10 {
+                    return;
+                }
+                collect_video_renderers(v, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                if out.len() >= 10 {
+                    return;
+                }
+                collect_video_renderers(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn resolve_innertube_stream(
+    client: &reqwest::Client,
+    artist: &str,
+    title: &str,
+    duration_ms: Option<u64>,
+    custom_url: Option<&str>,
+) -> Result<TrackCacheInfo, String> {
+    let expected_sec = duration_ms.unwrap_or(0) / 1000;
+
+    let (video_id, matched_title, matched_channel) = if let Some(url) = custom_url {
+        let id = extract_youtube_id(url).ok_or_else(|| "Could not extract a YouTube video ID from that URL.".to_string())?;
+        (id, title.to_string(), String::new())
+    } else {
+        let query = format!("{artist} {title} audio").trim().to_string();
+        let search_body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260101.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": query
+        });
+
+        let search_json: serde_json::Value = client
+            .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .json(&search_body)
+            .send()
+            .await
+            .map_err(|e| format!("Search request failed: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("Invalid search response: {e}"))?;
+
+        let mut candidates = Vec::new();
+        collect_video_renderers(&search_json, &mut candidates);
+        if candidates.is_empty() {
+            return Err("No matching YouTube tracks found.".into());
+        }
+
+        candidates.sort_by_key(|(_, t, c, d)| {
+            -score_video_candidate(t, c, *d, artist, title, expected_sec)
+        });
+        let best = candidates.remove(0);
+        (best.0, best.1, best.2)
+    };
+
+    // Use IOS InnerTube client — returns direct audio/mp4 stream URL with HTTP 206 Range seeking
+    let player_body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "videoId": video_id
+    });
+
+    let player_json: serde_json::Value = client
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header(
+            "User-Agent",
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        )
+        .json(&player_body)
+        .send()
+        .await
+        .map_err(|e| format!("Player request failed: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Invalid player response: {e}"))?;
+
+    let formats = player_json
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "No playable streams returned by YouTube.".to_string())?;
+
+    let mut best_audio: Option<(i64, String, Option<f64>)> = None;
+    for fmt in formats {
+        let mime = fmt.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+        let url = fmt.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if !mime.starts_with("audio/") || !url.starts_with("http") {
+            continue;
+        }
+        let bitrate = fmt.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+        // Prefer audio/mp4 (universal on both Android WebView & iOS WKWebView)
+        let bonus = if mime.starts_with("audio/mp4") { 500_000 } else { 0 };
+        let rank = bonus + bitrate;
+        let dur_sec = fmt
+            .get("approxDurationMs")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|ms| ms / 1000.0);
+
+        if best_audio.as_ref().map(|b| rank > b.0).unwrap_or(true) {
+            best_audio = Some((rank, url.to_string(), dur_sec));
+        }
+    }
+
+    let (_, stream_url, duration) =
+        best_audio.ok_or_else(|| "No direct audio stream found for this video.".to_string())?;
+
+    let video_title = player_json
+        .pointer("/videoDetails/title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&matched_title)
+        .to_string();
+    let uploader = player_json
+        .pointer("/videoDetails/author")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&matched_channel)
+        .to_string();
+
+    Ok(TrackCacheInfo {
+        file: String::new(),
+        file_path: String::new(),
+        stream_url,
+        source_type: if custom_url.is_some() { "custom".into() } else { "stream".into() },
+        source_url: format!("https://www.youtube.com/watch?v={video_id}"),
+        video_title,
+        uploader,
+        duration,
+        size: None,
+    })
+}
+
+async fn resolve_piped_stream(
+    client: &reqwest::Client,
+    artist: &str,
+    title: &str,
+    duration_ms: Option<u64>,
+) -> Result<TrackCacheInfo, String> {
+    let base = "https://pipedapi.ducks.party";
+    let query = format!("{artist} {title}").trim().to_string();
+    let search_json: serde_json::Value = client
+        .get(format!("{base}/search"))
+        .query(&[("q", query.as_str()), ("filter", "music_songs")])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let items = search_json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Empty Piped search".to_string())?;
+    let expected_sec = duration_ms.unwrap_or(0) / 1000;
+
+    let mut ranked: Vec<(i64, String, String, String)> = items
+        .iter()
+        .filter_map(|item| {
+            let rel = item.get("url").and_then(|v| v.as_str())?;
+            let id = extract_youtube_id(rel)?;
+            let t = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let c = item.get("uploaderName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let dur = item.get("duration").and_then(|v| v.as_u64());
+            let sc = score_video_candidate(&t, &c, dur, artist, title, expected_sec);
+            Some((sc, id, t, c))
+        })
+        .collect();
+
+    if ranked.is_empty() {
+        return Err("No Piped matches found".into());
+    }
+    ranked.sort_by_key(|x| -x.0);
+    let (_, video_id, t, c) = ranked.remove(0);
+
+    let streams_json: serde_json::Value = client
+        .get(format!("{base}/streams/{video_id}"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let audio_streams = streams_json
+        .get("audioStreams")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "No Piped audio streams".to_string())?;
+
+    let mut best: Option<(i64, String)> = None;
+    for s in audio_streams {
+        let url = s.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if !url.starts_with("http") {
+            continue;
+        }
+        let mime = s.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+        let br = s.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+        let bonus = if mime.starts_with("audio/mp4") { 500_000 } else { 0 };
+        let rank = bonus + br;
+        if best.as_ref().map(|b| rank > b.0).unwrap_or(true) {
+            best = Some((rank, url.to_string()));
+        }
+    }
+
+    let (_, stream_url) = best.ok_or_else(|| "No usable Piped stream URL".to_string())?;
+    Ok(TrackCacheInfo {
+        file: String::new(),
+        file_path: String::new(),
+        stream_url,
+        source_type: "stream".into(),
+        source_url: format!("https://www.youtube.com/watch?v={video_id}"),
+        video_title: t,
+        uploader: c,
+        duration: None,
+        size: None,
+    })
+}
+
+#[tauri::command]
+async fn resolve_mobile_stream(
+    artist: String,
+    title: String,
+    duration_ms: Option<u64>,
+    custom_url: Option<String>,
+) -> Result<TrackCacheInfo, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    match resolve_innertube_stream(&client, &artist, &title, duration_ms, custom_url.as_deref()).await {
+        Ok(info) => Ok(info),
+        Err(first_err) => {
+            if custom_url.is_some() {
+                return Err(first_err);
+            }
+            resolve_piped_stream(&client, &artist, &title, duration_ms)
+                .await
+                .map_err(|second_err| format!("{first_err} | fallback: {second_err}"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -578,6 +962,7 @@ pub fn run() {
             ytdlp_status,
             get_album_cache,
             download_track,
+            resolve_mobile_stream,
             save_local_track,
             clear_album_cache,
             save_export_pngs,
