@@ -957,6 +957,12 @@ function App() {
                       paintOrder="stroke fill"
                       textAnchor="middle"
                       dominantBaseline="middle"
+                      style={{
+                        fontSize: '240px',
+                        fontWeight: 900,
+                        fontStyle: 'italic',
+                        fontFamily: activeFontFamily,
+                      }}
                     >
                       {albumAverage}/10
                     </text>
