@@ -23,25 +23,62 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Build frontend
+        run: npm run build
+
       - name: Initialize Tauri iOS project
         run: |
           if [ ! -d "src-tauri/gen/apple" ]; then
             npx tauri ios init --ci
           fi
 
-      - name: Build unsigned iOS IPA
+      - name: Build unsigned iOS app via xcodebuild
         run: |
-          npx tauri ios build --ci --export-method debugging || true
-          mkdir -p ipa_out
-          APP_PATH=$(find src-tauri/gen/apple/build -name "*.app" | head -n 1)
-          if [ -n "$APP_PATH" ]; then
-            mkdir -p Payload
-            cp -R "$APP_PATH" Payload/
-            zip -r ipa_out/tempo-ios-sideload.ipa Payload
+          set -eo pipefail
+          cd src-tauri/gen/apple
+          PROJ=$(ls -d *.xcodeproj | head -n 1)
+          echo "Found project: $PROJ"
+          SCHEME=$(xcodebuild -list -json -project "$PROJ" | node -e "
+            const d = JSON.parse(require('fs').readFileSync(0,'utf8'));
+            const schemes = d.project?.schemes || [];
+            console.log(schemes.find(s => /ios/i.test(s)) || schemes[0] || '');
+          ")
+          echo "Using scheme: $SCHEME"
+          if [ -z "$SCHEME" ]; then
+            echo "No Xcode scheme found!"
+            exit 1
           fi
+
+          xcodebuild build \
+            -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ./derived \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned IPA
+        run: |
+          set -eo pipefail
+          APP_PATH=$(find src-tauri/gen/apple/derived/Build/Products -maxdepth 3 -name "*.app" | head -n 1)
+          echo "Found .app: $APP_PATH"
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app bundle found after xcodebuild!"
+            find src-tauri/gen/apple/derived/Build/Products -maxdepth 4 || true
+            exit 1
+          fi
+          rm -rf Payload ipa_out
+          mkdir -p Payload ipa_out
+          cp -R "$APP_PATH" Payload/
+          zip -r -9 ipa_out/tempo-ios-sideload.ipa Payload
+          ls -lh ipa_out/tempo-ios-sideload.ipa
 
       - name: Upload iOS IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: tempo-ios-ipa
           path: ipa_out/tempo-ios-sideload.ipa
+          if-no-files-found: error
