@@ -98,6 +98,7 @@ function App() {
   const [isExportingAll, setIsExportingAll] = useState(false);
   const [exportProgressText, setExportProgressText] = useState('');
   const [canvasScale, setCanvasScale] = useState(0.72);
+  const [inlinedCover, setInlinedCover] = useState({ url: '', dataUrl: '' });
   const canvasFrameRef = useRef(null);
   const [activeMap, setActiveMap] = useState("template");
   const [bgContrast, setBgContrast] = useState(1.2);
@@ -446,22 +447,69 @@ function App() {
     : gradientMaps[activeMap];
 
   const activeFontFamily = studioFonts.find(f => f.id === canvasFont)?.family || studioFonts[0].family;
+  const rawCoverUrl = selectedAlbum?.images?.[0]?.url || '';
+  const studioCoverUrl = (inlinedCover.url === rawCoverUrl && inlinedCover.dataUrl)
+    ? inlinedCover.dataUrl
+    : rawCoverUrl;
+
+  // Inline album artwork as a data URL when entering Studio so iOS WKWebView
+  // never fails remote CORS image decoding inside html-to-image's <foreignObject>.
+  useEffect(() => {
+    if (appPhase !== 'export' || !rawCoverUrl) return;
+    if (inlinedCover.url === rawCoverUrl && inlinedCover.dataUrl) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(rawCoverUrl, { mode: 'cors' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(blob);
+        });
+        if (!cancelled && typeof dataUrl === 'string') {
+          setInlinedCover({ url: rawCoverUrl, dataUrl });
+        }
+      } catch {
+        if (!cancelled) setInlinedCover({ url: rawCoverUrl, dataUrl: '' });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [appPhase, rawCoverUrl, inlinedCover.url, inlinedCover.dataUrl]);
+
+  const waitForCanvasImages = async (node) => {
+    if (document.fonts?.ready) {
+      await document.fonts.ready.catch(() => {});
+    }
+    const imgs = Array.from(node.querySelectorAll('img'));
+    await Promise.all(
+      imgs.map(async (img) => {
+        if (!img.complete || img.naturalWidth === 0) {
+          await new Promise((resolve) => {
+            img.addEventListener('load', resolve, { once: true });
+            img.addEventListener('error', resolve, { once: true });
+            setTimeout(resolve, 2000);
+          });
+        }
+        if (typeof img.decode === 'function') {
+          await Promise.race([
+            img.decode().catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 1200)),
+          ]);
+        }
+      })
+    );
+  };
 
   const captureCurrentCanvas = async () => {
     const node = document.getElementById('reviewCanvas');
-    // Ensure background <img> and cover images have fully decoded before snapshotting
-    const imgs = Array.from(node.querySelectorAll('img'));
-    await Promise.all(
-      imgs.map((img) => {
-        if (img.complete && img.naturalWidth > 0) return Promise.resolve();
-        return new Promise((resolve) => {
-          img.addEventListener('load', resolve, { once: true });
-          img.addEventListener('error', resolve, { once: true });
-          setTimeout(resolve, 1500);
-        });
-      })
-    );
-    return toPng(node, {
+    await waitForCanvasImages(node);
+
+    const opts = {
       cacheBust: false,
       pixelRatio: 2,
       width: 1080,
@@ -471,7 +519,19 @@ function App() {
         transformOrigin: 'top left',
         margin: '0',
       },
-    });
+    };
+
+    // Safari / iOS WKWebView lazily decodes <img> elements inside SVG <foreignObject>
+    // on the first drawImage pass, which causes blank/black backgrounds or covers.
+    const isWebKit = /AppleWebKit/i.test(navigator.userAgent) && !/Chrome|Chromium|Android/i.test(navigator.userAgent);
+    if (isWebKit) {
+      await toPng(node, opts);
+      await new Promise((r) => setTimeout(r, 60));
+      await toPng(node, opts);
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    return toPng(node, opts);
   };
 
   const exportImage = async () => {
@@ -502,7 +562,7 @@ function App() {
         setExportProgressText(`Rendering ${i + 1}/${slideKeys.length}...`);
         setActiveSlide(slide.id);
         // Wait for React render, run auto-scaler explicitly, wait 2 frames for layout + paint
-        await new Promise((r) => setTimeout(r, 90));
+        await new Promise((r) => setTimeout(r, 150));
         runTrackAutoScaler();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const dataUrl = await captureCurrentCanvas();
@@ -909,7 +969,7 @@ function App() {
             >
               <div className="watermark"></div>
               <GradientBackground
-                imageUrl={selectedAlbum.images[0]?.url}
+                imageUrl={studioCoverUrl}
                 stops={activeStops}
                 brightness={bgBrightness}
                 contrast={bgContrast}
@@ -921,7 +981,7 @@ function App() {
 
               {/* SLIDE 1 */}
               <div className="slide" style={{ display: activeSlide === '1' ? 'flex' : 'none' }}>
-                <img src={selectedAlbum.images[0]?.url} crossOrigin="anonymous" className="album-cover-main" />
+                <img src={studioCoverUrl} crossOrigin="anonymous" className="album-cover-main" />
                 <h1 className="artist-name">{selectedAlbum.artists[0].name}</h1>
                 <h1 className="album-name">{selectedAlbum.name}</h1>
                 <p className="metadata">({selectedAlbum.release_date.substring(0, 4)}) | {selectedAlbum.total_tracks} TRACKS | {selectedAlbum.totalMinutes} MIN</p>
@@ -961,7 +1021,7 @@ function App() {
                     </div>
 
                     <div className="panel-right-info">
-                      <img src={selectedAlbum.images[0]?.url} crossOrigin="anonymous" className="album-cover-small" />
+                      <img src={studioCoverUrl} crossOrigin="anonymous" className="album-cover-small" />
                       <p className="metadata" style={{ fontSize: '20px', lineHeight: 1.4 }}>({selectedAlbum.release_date.substring(0, 4)})<br/>{selectedAlbum.total_tracks} TRACKS<br/>{selectedAlbum.totalMinutes} MIN</p>
                       <div className="panel score-legend-box">
                         <div><span className="g-11">11</span></div>
@@ -980,7 +1040,7 @@ function App() {
               <div className="slide" style={{ display: activeSlide === '3' ? 'flex' : 'none' }}>
                 <h2 className="header-text">ALBUM REVIEW</h2>
                 <div className="score-overlay">
-                  <img src={selectedAlbum.images[0]?.url} crossOrigin="anonymous" className="album-cover-main" />
+                  <img src={studioCoverUrl} crossOrigin="anonymous" className="album-cover-main" />
                   <svg
                     className="svg-score-container"
                     width="1000"
