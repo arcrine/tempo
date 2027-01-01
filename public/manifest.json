@@ -1,0 +1,17 @@
+{
+  "name": "tempo",
+  "short_name": "tempo",
+  "description": "Album review, ranking, and slide tool",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
