@@ -4,13 +4,20 @@ export function isTauriApp() {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
 
+export const APP_VERSION = '0.1.0';
+
 /**
- * Fetches JSON via standard fetch(), falling back to Rust reqwest (webpki-root-certs)
- * inside Tauri if the WebView fetch throws (e.g. Android/iOS emulator/TLS quirks).
+ * Fetches JSON via standard fetch() with timeout, falling back to Rust reqwest
+ * (webpki-root-certs) inside Tauri if the WebView fetch throws (e.g. CORS/TLS/timeout).
  */
-export async function fetchJsonWithFallback(url) {
+export async function fetchJsonWithFallback(url, timeoutMs = 10000) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, controller ? { signal: controller.signal } : undefined);
+    if (res.status === 429) {
+      throw new Error('Rate-limited by music lookup service (HTTP 429). Wait a few seconds and retry.');
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -19,8 +26,45 @@ export async function fetchJsonWithFallback(url) {
     if (isTauriApp()) {
       return await invoke('http_get_json', { url });
     }
+    if (webErr?.name === 'AbortError') {
+      throw new Error('Request timed out. Check your connection and try again.');
+    }
     throw webErr;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+}
+
+export async function checkForAppUpdate() {
+  if (!isTauriApp()) return null;
+  try {
+    return await invoke('check_for_update');
+  } catch {
+    return null;
+  }
+}
+
+export async function installWindowsUpdate({ url, filename }) {
+  if (!isTauriApp()) throw new Error('Auto-install requires the desktop app.');
+  return await invoke('install_windows_update', { url, filename });
+}
+
+export async function downloadAndroidUpdate({ url, filename }) {
+  if (!isTauriApp()) throw new Error('APK download requires the Android app.');
+  return await invoke('download_android_update', { url, filename });
+}
+
+export async function openExternalUrl(url) {
+  if (isTauriApp()) {
+    try {
+      await invoke('open_external_url', { url });
+      return true;
+    } catch {
+      // Fall through to browser open on mobile
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+  return true;
 }
 
 function hydrateTauriTrack(track) {

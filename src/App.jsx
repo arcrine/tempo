@@ -1,13 +1,41 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useMemo } from 'react';
 import { toPng } from 'html-to-image';
 import ListeningRoom from './components/ListeningRoom';
 import GradientBackground from './components/GradientBackground';
-import { clearAlbumAudioCache, fetchJsonWithFallback, saveExportPngs } from './lib/audioBackend';
+import {
+  APP_VERSION,
+  isTauriApp,
+  clearAlbumAudioCache,
+  fetchJsonWithFallback,
+  saveExportPngs,
+  checkForAppUpdate,
+  installWindowsUpdate,
+  downloadAndroidUpdate,
+  openExternalUrl,
+} from './lib/audioBackend';
 import './App.css';
 
-function toHiResArtwork(url) {
-  if (!url) return '';
-  return url.replace('100x100bb', '1000x1000bb');
+function makeArtworkSizes(rawUrl) {
+  if (!rawUrl) return { url: '', url600: '', url400: '', url100: '' };
+  const url100 = rawUrl;
+  const swap = (size) => rawUrl.replace(/\d+x\d+(?=bb\.)/, `${size}x${size}`);
+  return {
+    url: swap(1000),
+    url600: swap(600),
+    url400: swap(400),
+    url100,
+  };
+}
+
+function artworkFallback(fallbacks) {
+  return (e) => {
+    const img = e.currentTarget;
+    const step = parseInt(img.dataset.fbStep || '0', 10);
+    if (step < fallbacks.length && fallbacks[step]) {
+      img.dataset.fbStep = String(step + 1);
+      img.src = fallbacks[step];
+    }
+  };
 }
 
 const gradientMaps = {
@@ -93,6 +121,15 @@ function App() {
   const [albumAverage, setAlbumAverage] = useState(0);
   const [audioPreview, setAudioPreview] = useState(null);
   const audioRef = useRef(new Audio());
+  const searchReqIdRef = useRef(0);
+  const albumReqIdRef = useRef(0);
+  const rankingSessionRef = useRef(0);
+
+  const [updateInfo, setUpdateInfo] = useState(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState('');
+  const [checkedForUpdate, setCheckedForUpdate] = useState(false);
 
   const [activeSlide, setActiveSlide] = useState('1');
   const [isExportingAll, setIsExportingAll] = useState(false);
@@ -120,53 +157,147 @@ function App() {
   };
 
   const resetApp = () => {
+    rankingSessionRef.current += 1;
+    searchReqIdRef.current += 1;
+    albumReqIdRef.current += 1;
     audioRef.current.pause();
     setAudioPreview(null);
+    setCurrentPair(null);
+    setIsLoading(false);
     if (selectedAlbum?.id) {
       cleanupAlbumAudio(selectedAlbum.id);
     } else {
       setCachedAudio({});
     }
+    setInlinedCover({ url: '', dataUrl: '' });
     setSelectedAlbum(null); setAlbums([]); setAppPhase("search"); setSearchKey(""); setScratchpad(""); setActiveSlide('1');
+  };
+
+  // Check GitHub Releases quietly once on startup inside the native app
+  useEffect(() => {
+    if (!isTauriApp()) return;
+    let cancelled = false;
+    checkForAppUpdate().then((info) => {
+      if (cancelled) return;
+      setCheckedForUpdate(true);
+      if (info?.hasUpdate) setUpdateInfo(info);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleManualUpdateCheck = async () => {
+    if (!isTauriApp()) {
+      openExternalUrl('https://github.com/arcrine/tempo/releases/latest');
+      return;
+    }
+    setUpdateStatus('Checking for updates...');
+    const info = await checkForAppUpdate();
+    setCheckedForUpdate(true);
+    if (info?.hasUpdate) {
+      setUpdateInfo(info);
+      setUpdateStatus('');
+      setShowUpdateModal(true);
+    } else if (info) {
+      setUpdateInfo(info);
+      setUpdateStatus('');
+      alert(`tempo is up to date (v${info.currentVersion}).`);
+    } else {
+      setUpdateStatus('');
+      alert('Could not reach GitHub to check for updates right now.');
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo) return;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+    const isAndroid = /Android/i.test(ua);
+    const isIos = /iPhone|iPad|iPod/i.test(ua);
+    const isWindows = /Windows/i.test(ua);
+
+    if (isIos) {
+      openExternalUrl(updateInfo.releaseUrl);
+      return;
+    }
+
+    setIsUpdating(true);
+    try {
+      if (isWindows && updateInfo.windowsUrl && updateInfo.windowsFilename) {
+        setUpdateStatus('Downloading installer...');
+        await installWindowsUpdate({
+          url: updateInfo.windowsUrl,
+          filename: updateInfo.windowsFilename,
+        });
+        setUpdateStatus('Launching installer...');
+      } else if (isAndroid && updateInfo.androidUrl && updateInfo.androidFilename) {
+        setUpdateStatus('Downloading APK...');
+        const res = await downloadAndroidUpdate({
+          url: updateInfo.androidUrl,
+          filename: updateInfo.androidFilename,
+        });
+        setUpdateStatus(`Saved to ${res.folder}. Open it from your Downloads to install.`);
+      } else {
+        openExternalUrl(updateInfo.releaseUrl);
+        setUpdateStatus('Opened release page.');
+      }
+    } catch (err) {
+      setUpdateStatus(`Update failed: ${err?.message || String(err)}`);
+    } finally {
+      setIsUpdating(false);
+    }
   };
 
   const searchAlbums = async (e) => {
     e.preventDefault();
     const term = searchKey.trim();
     if (!term) return;
+    const reqId = ++searchReqIdRef.current;
     setIsLoading(true);
     try {
       const data = await fetchJsonWithFallback(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=album&limit=12`
+        `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=album&limit=12`,
+        10000
       );
-      const mapped = (data.results || []).map(item => ({
-        id: String(item.collectionId),
-        name: item.collectionName,
-        artists: [{ id: String(item.artistId || ''), name: item.artistName }],
-        images: [{ url: toHiResArtwork(item.artworkUrl100) }],
-        release_date: item.releaseDate || '',
-        total_tracks: item.trackCount || 0,
-        primaryGenreName: item.primaryGenreName || '',
-      }));
+      if (reqId !== searchReqIdRef.current) return;
+      const mapped = (data.results || [])
+        .filter(item => item && item.collectionId && item.collectionName)
+        .map(item => ({
+          id: String(item.collectionId),
+          name: item.collectionName,
+          artists: [{ id: String(item.artistId || ''), name: item.artistName || 'Unknown Artist' }],
+          images: [makeArtworkSizes(item.artworkUrl100)],
+          release_date: item.releaseDate || '',
+          total_tracks: item.trackCount || 0,
+          primaryGenreName: item.primaryGenreName || '',
+        }));
       setAlbums(mapped);
+      if (mapped.length === 0) {
+        alert(`No albums found for "${term}".`);
+      }
     } catch (error) {
+      if (reqId !== searchReqIdRef.current) return;
       console.error(error);
       alert(`Error searching albums: ${error?.message || String(error)}`);
     } finally {
-      setIsLoading(false);
+      if (reqId === searchReqIdRef.current) setIsLoading(false);
     }
   };
 
   const getAlbumDetails = async (albumId) => {
+    const reqId = ++albumReqIdRef.current;
     try {
       setAlbums([]); setIsLoading(true);
       const data = await fetchJsonWithFallback(
-        `https://itunes.apple.com/lookup?id=${encodeURIComponent(albumId)}&entity=song`
+        `https://itunes.apple.com/lookup?id=${encodeURIComponent(albumId)}&entity=song`,
+        12000
       );
+      if (reqId !== albumReqIdRef.current) return;
       const results = data.results || [];
       const albumInfo = results.find(r => r.wrapperType === 'collection') || results[0];
       const songItems = results
-        .filter(r => r.wrapperType === 'track')
+        .filter(r => r.wrapperType === 'track' && r.trackId && r.trackName)
+        .sort((a, b) => ((a.discNumber || 1) - (b.discNumber || 1)) || ((a.trackNumber || 0) - (b.trackNumber || 0)))
         .map(t => ({
           id: String(t.trackId),
           name: t.trackName,
@@ -184,9 +315,9 @@ function App() {
       const totalMinutes = Math.round(totalMs / 60000);
       const normalizedAlbum = {
         id: String(albumInfo.collectionId),
-        name: albumInfo.collectionName,
-        artists: [{ id: String(albumInfo.artistId || ''), name: albumInfo.artistName }],
-        images: [{ url: toHiResArtwork(albumInfo.artworkUrl100) }],
+        name: albumInfo.collectionName || 'Untitled Album',
+        artists: [{ id: String(albumInfo.artistId || ''), name: albumInfo.artistName || 'Unknown Artist' }],
+        images: [makeArtworkSizes(albumInfo.artworkUrl100)],
         release_date: albumInfo.releaseDate || '',
         total_tracks: songItems.length,
         totalMinutes,
@@ -197,6 +328,7 @@ function App() {
       setCustomGenres(albumInfo.primaryGenreName || ""); 
       setScratchpad("");
       setCachedAudio({});
+      setInlinedCover({ url: '', dataUrl: '' });
       
       const initialTrackData = {};
       songItems.forEach(track => { 
@@ -204,8 +336,13 @@ function App() {
       });
       setTrackData(initialTrackData);
       setAppPhase("listen");
-    } catch (error) { console.error(error); alert(`Error loading album: ${error?.message || String(error)}`); } 
-    finally { setIsLoading(false); }
+    } catch (error) {
+      if (reqId !== albumReqIdRef.current) return;
+      console.error(error);
+      alert(`Error loading album: ${error?.message || String(error)}`);
+    } finally {
+      if (reqId === albumReqIdRef.current) setIsLoading(false);
+    }
   };
 
   const updateTrackData = (trackId, property, value) => {
@@ -221,59 +358,81 @@ function App() {
   };
 
   const startRanking = async () => {
-    setMatchupCount(0);
-    setAppPhase("ranker"); setIsLoading(true);
-    
-    const activeTracks = Object.keys(trackData).filter(id => !trackData[id].excluded).map(id => {
-      const spotifyTrack = selectedAlbum.tracks.items.find(t => t.id === id);
-      return { 
-        id, 
-        name: trackData[id].name, 
-        thought: trackData[id].thought,
-        originalScore: parseFloat(trackData[id].score) || 0,
-        local_audio: cachedAudio[id]?.url || null,
-        spotify_preview: spotifyTrack?.preview_url
-      };
-    });
-    
-    for (let track of activeTracks) {
-      if (track.local_audio) { track.preview_url = track.local_audio; continue; }
-      if (track.spotify_preview) { track.preview_url = track.spotify_preview; continue; }
-      try {
-        const query = encodeURIComponent(`${selectedAlbum.artists[0].name} ${track.name}`);
-        const res = await fetch(`https://itunes.apple.com/search?term=${query}&entity=song&limit=10`);
-        const data = await res.json();
-        const artistLower = selectedAlbum.artists[0].name.toLowerCase();
-        const trackLower = track.name.toLowerCase();
-        const match = data.results.find(r => 
-          (r.artistName.toLowerCase().includes(artistLower) || artistLower.includes(r.artistName.toLowerCase())) &&
-          (r.trackName.toLowerCase().includes(trackLower) || trackLower.includes(r.trackName.toLowerCase()))
-        );
-        if (match) track.preview_url = match.previewUrl;
-      } catch (e) {}
+    const activeTracks = Object.keys(trackData)
+      .filter(id => !trackData[id].excluded)
+      .map(id => {
+        const albumTrack = selectedAlbum.tracks.items.find(t => t.id === id);
+        return {
+          id,
+          name: trackData[id].name,
+          thought: trackData[id].thought,
+          originalScore: parseFloat(trackData[id].score) || 0,
+          local_audio: cachedAudio[id]?.url || null,
+          preview_url: cachedAudio[id]?.url || albumTrack?.preview_url || null,
+        };
+      });
+
+    if (activeTracks.length === 0) {
+      alert('Include at least one track before ranking.');
+      return;
     }
+
+    const sessionId = ++rankingSessionRef.current;
+    setMatchupCount(0);
+    setAppPhase("ranker");
+    setIsLoading(true);
+
+    // Only fill missing previews for at most 4 tracks (prevents iTunes rate-limiting on big albums!)
+    const missing = activeTracks.filter(t => !t.preview_url).slice(0, 4);
+    if (missing.length > 0) {
+      const artistLower = (selectedAlbum.artists[0]?.name || '').toLowerCase();
+      await Promise.all(
+        missing.map(async (track) => {
+          try {
+            const query = encodeURIComponent(`${selectedAlbum.artists[0].name} ${track.name}`);
+            const data = await fetchJsonWithFallback(
+              `https://itunes.apple.com/search?term=${query}&entity=song&limit=5`,
+              3500
+            );
+            const trackLower = track.name.toLowerCase();
+            const match = (data.results || []).find(r =>
+              ((r.artistName || '').toLowerCase().includes(artistLower) || artistLower.includes((r.artistName || '').toLowerCase())) &&
+              ((r.trackName || '').toLowerCase().includes(trackLower) || trackLower.includes((r.trackName || '').toLowerCase()))
+            );
+            if (match?.previewUrl) track.preview_url = match.previewUrl;
+          } catch {
+            // Skip silently so ranking opens immediately
+          }
+        })
+      );
+    }
+
+    if (sessionId !== rankingSessionRef.current) return;
     setIsLoading(false);
 
     const getPreference = (a, b) => new Promise(resolve => {
+      if (sessionId !== rankingSessionRef.current) return resolve(a);
       setMatchupCount(prev => prev + 1);
       setCurrentPair({ a, b, resolve });
     });
     const merge = async (left, right) => {
       let result = []; let i = 0, j = 0;
       while (i < left.length && j < right.length) {
+        if (sessionId !== rankingSessionRef.current) return result;
         const winner = await getPreference(left[i], right[j]);
         if (winner.id === left[i].id) { result.push(left[i]); i++; } else { result.push(right[j]); j++; }
       }
       return result.concat(left.slice(i)).concat(right.slice(j));
     };
     const mergeSort = async (arr) => {
-      if (arr.length <= 1) return arr;
+      if (arr.length <= 1 || sessionId !== rankingSessionRef.current) return arr;
       const mid = Math.floor(arr.length / 2);
       return await merge(await mergeSort(arr.slice(0, mid)), await mergeSort(arr.slice(mid)));
     };
 
     const sorted = await mergeSort(activeTracks);
-    
+    if (sessionId !== rankingSessionRef.current) return;
+
     const allScores = sorted.map(t => t.originalScore).sort((a, b) => b - a);
     let totalScore = 0;
     const reconciledTracks = sorted.map((track, index) => {
@@ -284,17 +443,16 @@ function App() {
 
     setCurrentPair(null);
     setRankedTracks(reconciledTracks);
-    setAlbumAverage((totalScore / reconciledTracks.length).toFixed(1));
+    setAlbumAverage(reconciledTracks.length > 0 ? (totalScore / reconciledTracks.length).toFixed(1) : '0.0');
     setAppPhase("results");
   };
 
   const handleFinalScoreChange = (index, newScore) => {
-    const newTracks = [...rankedTracks];
-    newTracks[index].finalScore = newScore;
+    const newTracks = rankedTracks.map((t, i) => (i === index ? { ...t, finalScore: newScore } : t));
     setRankedTracks(newTracks);
     let total = 0;
-    newTracks.forEach(t => total += parseFloat(t.finalScore) || 0);
-    setAlbumAverage((total / newTracks.length).toFixed(1));
+    newTracks.forEach(t => { total += parseFloat(t.finalScore) || 0; });
+    setAlbumAverage(newTracks.length > 0 ? (total / newTracks.length).toFixed(1) : '0.0');
   };
 
   const moveTrack = (index, direction) => {
@@ -373,43 +531,55 @@ function App() {
       if (list.length === 0) continue;
       const maxCount = Math.max(...list.map(p => p.querySelectorAll('.track').length), 1);
       const isSlide4 = list[0].dataset.panelType === 'slide4';
-      let fontSize = isSlide4
+      const maxFont = isSlide4
         ? Math.min(38, Math.max(16, (620 / maxCount) * 0.72))
         : Math.min(32, Math.max(15, (560 / maxCount) * 0.76));
-      let gap = Math.min(isSlide4 ? 18 : 16, Math.max(4, 150 / maxCount));
+      const baseGap = Math.min(isSlide4 ? 18 : 16, Math.max(4, 150 / maxCount));
 
-      // Apply candidate size to every panel in this group and shrink until ALL fit cleanly
-      const apply = () => {
+      // Binary search for the largest font size that fits cleanly (max ~8 reflows instead of 100!)
+      const apply = (fs) => {
+        const ratio = maxFont > 0 ? fs / maxFont : 1;
+        const g = Math.max(2, baseGap * ratio);
         for (const panel of list) {
-          panel.style.gap = `${gap}px`;
+          panel.style.gap = `${g}px`;
           panel.querySelectorAll('.track').forEach(track => {
-            track.style.fontSize = `${fontSize}px`;
+            track.style.fontSize = `${fs}px`;
           });
         }
+        return g;
       };
 
-      const fitsAll = () => {
+      const fitsAll = (g) => {
         for (const panel of list) {
-          if (panel.offsetParent === null) continue; // hidden slide
+          if (panel.offsetParent === null) continue;
           const cs = getComputedStyle(panel);
           const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
           const maxInner = panel.clientHeight - padY;
           const tracks = Array.from(panel.querySelectorAll('.track'));
           const totalH =
             tracks.reduce((sum, t) => sum + t.getBoundingClientRect().height, 0) +
-            Math.max(0, tracks.length - 1) * gap;
+            Math.max(0, tracks.length - 1) * g;
           if (maxInner > 0 && totalH > maxInner + 1) return false;
         }
         return true;
       };
 
-      apply();
-      let safety = 0;
-      while (!fitsAll() && fontSize > 10 && safety < 100) {
-        fontSize -= 0.5;
-        if (gap > 2) gap -= 0.25;
-        apply();
-        safety++;
+      let g = apply(maxFont);
+      if (!fitsAll(g)) {
+        let lo = 10;
+        let hi = maxFont;
+        let best = lo;
+        for (let iter = 0; iter < 8; iter++) {
+          const mid = (lo + hi) / 2;
+          g = apply(mid);
+          if (fitsAll(g)) {
+            best = mid;
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+        }
+        apply(best);
       }
     }
   };
@@ -438,7 +608,7 @@ function App() {
     if (trackData[trackId]?.underrated) icons += "🌟 ";
     if (trackData[trackId]?.best || track.rank === 1) icons += "👑 ";
     if (trackData[trackId]?.nowPlaying) icons += "🎶 ";
-    if (track.rank === rankedTracks.length) icons += "💔 ";
+    if (rankedTracks.length > 1 && track.rank === rankedTracks.length) icons += "💔 ";
     return icons.trim();
   };
 
@@ -447,39 +617,53 @@ function App() {
     : gradientMaps[activeMap];
 
   const activeFontFamily = studioFonts.find(f => f.id === canvasFont)?.family || studioFonts[0].family;
-  const rawCoverUrl = selectedAlbum?.images?.[0]?.url || '';
+  const coverObj = selectedAlbum?.images?.[0] || {};
+  const rawCoverUrl = coverObj.url || '';
   const studioCoverUrl = (inlinedCover.url === rawCoverUrl && inlinedCover.dataUrl)
     ? inlinedCover.dataUrl
     : rawCoverUrl;
+  const studioCoverFallbacks = [coverObj.url600, coverObj.url100].filter(Boolean);
+  const onStudioCoverError = artworkFallback(studioCoverFallbacks);
 
   // Inline album artwork as a data URL when entering Studio so iOS WKWebView
   // never fails remote CORS image decoding inside html-to-image's <foreignObject>.
+  // Tracks attempted URL in state so failures never loop.
   useEffect(() => {
     if (appPhase !== 'export' || !rawCoverUrl) return;
-    if (inlinedCover.url === rawCoverUrl && inlinedCover.dataUrl) return;
+    if (inlinedCover.url === rawCoverUrl) return;
     let cancelled = false;
+    const candidates = [rawCoverUrl, coverObj.url600, coverObj.url100].filter(Boolean);
     (async () => {
-      try {
-        const res = await fetch(rawCoverUrl, { mode: 'cors' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const blob = await res.blob();
-        const dataUrl = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
-        if (!cancelled && typeof dataUrl === 'string') {
-          setInlinedCover({ url: rawCoverUrl, dataUrl });
+      for (const candidate of candidates) {
+        if (cancelled) return;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 6000) : null;
+        try {
+          const res = await fetch(candidate, { mode: 'cors', signal: controller?.signal });
+          if (!res.ok) continue;
+          const blob = await res.blob();
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = reject;
+            reader.readAsDataURL(blob);
+          });
+          if (!cancelled && typeof dataUrl === 'string') {
+            setInlinedCover({ url: rawCoverUrl, dataUrl });
+            return;
+          }
+        } catch {
+          // Try next smaller artwork size
+        } finally {
+          if (timer) clearTimeout(timer);
         }
-      } catch {
-        if (!cancelled) setInlinedCover({ url: rawCoverUrl, dataUrl: '' });
       }
+      if (!cancelled) setInlinedCover({ url: rawCoverUrl, dataUrl: '' });
     })();
     return () => {
       cancelled = true;
     };
-  }, [appPhase, rawCoverUrl, inlinedCover.url, inlinedCover.dataUrl]);
+  }, [appPhase, rawCoverUrl, coverObj.url600, coverObj.url100, inlinedCover.url]);
 
   const waitForCanvasImages = async (node) => {
     if (document.fonts?.ready) {
@@ -584,13 +768,12 @@ function App() {
     }
   };
 
-  // --- DYNAMIC CHUNKING LOGIC FOR BIG ALBUMS ---
-  const MAX_TRACKS = 11; 
-  let trackChunks = [];
-  let rankedChunks = [];
-  let slideKeys = [];
-
-  if (appPhase === "export" && selectedAlbum) {
+  // --- DYNAMIC CHUNKING LOGIC FOR BIG ALBUMS (memoized for snappy slider updates) ---
+  const { trackChunks, rankedChunks, slideKeys } = useMemo(() => {
+    if (appPhase !== "export" || !selectedAlbum) {
+      return { trackChunks: [], rankedChunks: [], slideKeys: [] };
+    }
+    const MAX_TRACKS = 11;
     const chunkArray = (arr, max) => {
       if (!arr || arr.length === 0) return [];
       if (arr.length <= max) return [arr];
@@ -603,16 +786,16 @@ function App() {
       return chunks;
     };
 
-    trackChunks = chunkArray(selectedAlbum.tracks.items, MAX_TRACKS);
-    rankedChunks = chunkArray(rankedTracks, MAX_TRACKS);
-
-    slideKeys = [
+    const tChunks = chunkArray(selectedAlbum.tracks.items, MAX_TRACKS);
+    const rChunks = chunkArray(rankedTracks, MAX_TRACKS);
+    const keys = [
       { id: '1', label: '1' },
-      ...trackChunks.map((_, i) => ({ id: `2-${i}`, label: trackChunks.length > 1 ? `2${String.fromCharCode(65+i)}` : '2' })),
+      ...tChunks.map((_, i) => ({ id: `2-${i}`, label: tChunks.length > 1 ? `2${String.fromCharCode(65 + i)}` : '2' })),
       { id: '3', label: '3' },
-      ...rankedChunks.map((_, i) => ({ id: `4-${i}`, label: rankedChunks.length > 1 ? `4${String.fromCharCode(65+i)}` : '4' }))
+      ...rChunks.map((_, i) => ({ id: `4-${i}`, label: rChunks.length > 1 ? `4${String.fromCharCode(65 + i)}` : '4' })),
     ];
-  }
+    return { trackChunks: tChunks, rankedChunks: rChunks, slideKeys: keys };
+  }, [appPhase, selectedAlbum, rankedTracks]);
 
   return (
     <div className="app-container">
@@ -641,14 +824,82 @@ function App() {
         </div>
 
         <div className="app-header-actions">
+          {updateInfo?.hasUpdate ? (
+            <button
+              type="button"
+              onClick={() => setShowUpdateModal(true)}
+              className="btn-update-pill app-header-btn"
+            >
+              Update v{updateInfo.latestVersion}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleManualUpdateCheck}
+              className="app-version-btn"
+              title={checkedForUpdate ? 'Check for updates' : 'tempo version'}
+              disabled={updateStatus === 'Checking for updates...'}
+            >
+              {updateStatus === 'Checking for updates...' ? '...' : `v${APP_VERSION}`}
+            </button>
+          )}
           {appPhase !== "search" && appPhase !== "listen" && (
-            <button onClick={() => { audioRef.current.pause(); setAudioPreview(null); setAppPhase("listen"); }} className="btn-secondary app-header-btn">
+            <button onClick={() => { rankingSessionRef.current += 1; audioRef.current.pause(); setAudioPreview(null); setCurrentPair(null); setIsLoading(false); setAppPhase("listen"); }} className="btn-secondary app-header-btn">
               Player
             </button>
           )}
           {appPhase !== "search" && <button onClick={resetApp} className="btn-secondary app-header-btn">New</button>}
         </div>
       </div>
+
+      {showUpdateModal && updateInfo && (
+        <div className="update-modal-backdrop" onClick={() => !isUpdating && setShowUpdateModal(false)}>
+          <div className="update-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="update-modal-head">
+              <div>
+                <span className="studio-label">UPDATE AVAILABLE</span>
+                <h2 className="update-modal-title">tempo v{updateInfo.latestVersion}</h2>
+                <p className="update-modal-sub">Current: v{updateInfo.currentVersion}</p>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary app-header-btn"
+                disabled={isUpdating}
+                onClick={() => setShowUpdateModal(false)}
+              >
+                Close
+              </button>
+            </div>
+            {updateInfo.notes && (
+              <pre className="update-modal-notes">{updateInfo.notes.slice(0, 1200)}</pre>
+            )}
+            {updateStatus && <p className="update-modal-status">{updateStatus}</p>}
+            <div className="update-modal-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => openExternalUrl(updateInfo.releaseUrl)}
+              >
+                Release Notes
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={isUpdating}
+                onClick={handleInstallUpdate}
+              >
+                {isUpdating
+                  ? 'Downloading...'
+                  : /Windows/i.test(navigator.userAgent || '')
+                    ? 'Install Update'
+                    : /Android/i.test(navigator.userAgent || '')
+                      ? 'Download APK'
+                      : 'Open Release (.ipa)'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {appPhase === "search" && !isLoading && (
         <div className="search-stage">
@@ -667,13 +918,23 @@ function App() {
           </div>
           {albums.length > 0 && (
             <div className="album-results-grid">
-              {albums.map(album => (
-                <div key={album.id} onClick={() => getAlbumDetails(album.id)} className="album-grid-item">
-                  <img src={album.images[0]?.url} alt={album.name} />
-                  <p className="album-grid-title">{album.name}</p>
-                  <p className="album-grid-artist">{album.artists[0].name}</p>
-                </div>
-              ))}
+              {albums.map(album => {
+                const img = album.images[0] || {};
+                const gridSrc = img.url400 || img.url100 || img.url || '';
+                return (
+                  <div key={album.id} onClick={() => getAlbumDetails(album.id)} className="album-grid-item">
+                    <img
+                      src={gridSrc}
+                      loading="lazy"
+                      decoding="async"
+                      onError={artworkFallback([img.url100])}
+                      alt={album.name}
+                    />
+                    <p className="album-grid-title">{album.name}</p>
+                    <p className="album-grid-artist">{album.artists[0].name}</p>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -683,6 +944,19 @@ function App() {
         <div className="loading-state">
           <span className="lr-spinner" />
           <span>Loading...</span>
+          <button
+            type="button"
+            className="btn-secondary app-header-btn"
+            onClick={() => {
+              searchReqIdRef.current += 1;
+              albumReqIdRef.current += 1;
+              rankingSessionRef.current += 1;
+              setIsLoading(false);
+              if (appPhase === 'ranker' && !currentPair) setAppPhase('listen');
+            }}
+          >
+            Cancel
+          </button>
         </div>
       )}
 
@@ -705,7 +979,7 @@ function App() {
       {appPhase === "ranker" && currentPair && !isLoading && (
         <div className="ranker-stage">
           {selectedAlbum?.images?.[0]?.url && (
-            <div className="lr-ambient-bg" style={{ backgroundImage: `url(${selectedAlbum.images[0].url})` }} aria-hidden="true" />
+            <div className="lr-ambient-bg" style={{ backgroundImage: `url(${selectedAlbum.images[0].url400 || selectedAlbum.images[0].url})` }} aria-hidden="true" />
           )}
           <div className="ranker-header">
             <span className="ranker-meta">
@@ -786,11 +1060,16 @@ function App() {
       {appPhase === "results" && (
         <div className="results-stage">
           {selectedAlbum?.images?.[0]?.url && (
-            <div className="lr-ambient-bg" style={{ backgroundImage: `url(${selectedAlbum.images[0].url})` }} aria-hidden="true" />
+            <div className="lr-ambient-bg" style={{ backgroundImage: `url(${selectedAlbum.images[0].url400 || selectedAlbum.images[0].url})` }} aria-hidden="true" />
           )}
 
           <div className="results-hero">
-            <img src={selectedAlbum?.images?.[0]?.url} alt="" className="results-cover" />
+            <img
+              src={selectedAlbum?.images?.[0]?.url400 || selectedAlbum?.images?.[0]?.url}
+              onError={artworkFallback([selectedAlbum?.images?.[0]?.url100])}
+              alt=""
+              className="results-cover"
+            />
             <div className="results-hero-meta">
               <h1 className="results-title">Your ranking</h1>
               <p className="results-subtitle">{selectedAlbum?.name} — tweak the order or scores however you want.</p>
@@ -981,7 +1260,7 @@ function App() {
 
               {/* SLIDE 1 */}
               <div className="slide" style={{ display: activeSlide === '1' ? 'flex' : 'none' }}>
-                <img src={studioCoverUrl} crossOrigin="anonymous" className="album-cover-main" />
+                <img src={studioCoverUrl} onError={onStudioCoverError} crossOrigin="anonymous" className="album-cover-main" />
                 <h1 className="artist-name">{selectedAlbum.artists[0].name}</h1>
                 <h1 className="album-name">{selectedAlbum.name}</h1>
                 <p className="metadata">({selectedAlbum.release_date.substring(0, 4)}) | {selectedAlbum.total_tracks} TRACKS | {selectedAlbum.totalMinutes} MIN</p>
@@ -1021,7 +1300,7 @@ function App() {
                     </div>
 
                     <div className="panel-right-info">
-                      <img src={studioCoverUrl} crossOrigin="anonymous" className="album-cover-small" />
+                      <img src={studioCoverUrl} onError={onStudioCoverError} crossOrigin="anonymous" className="album-cover-small" />
                       <p className="metadata" style={{ fontSize: '20px', lineHeight: 1.4 }}>({selectedAlbum.release_date.substring(0, 4)})<br/>{selectedAlbum.total_tracks} TRACKS<br/>{selectedAlbum.totalMinutes} MIN</p>
                       <div className="panel score-legend-box">
                         <div><span className="g-11">11</span></div>
@@ -1040,7 +1319,7 @@ function App() {
               <div className="slide" style={{ display: activeSlide === '3' ? 'flex' : 'none' }}>
                 <h2 className="header-text">ALBUM REVIEW</h2>
                 <div className="score-overlay">
-                  <img src={studioCoverUrl} crossOrigin="anonymous" className="album-cover-main" />
+                  <img src={studioCoverUrl} onError={onStudioCoverError} crossOrigin="anonymous" className="album-cover-main" />
                   <svg
                     className="svg-score-container"
                     width="1000"

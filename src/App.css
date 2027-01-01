@@ -38,14 +38,24 @@ button, input, select, textarea {
 
 .header-text { font-size: 42px; letter-spacing: 2px; text-shadow: 0 0 15px rgba(255,255,255,0.5); padding: 15px 0; margin-top: -15px; margin-bottom: 15px; }
 
-/* Crisp glow title text (avoids Android WebView -webkit-background-clip: text white-box bug) */
+/* Crisp metallic title gradient everywhere except Android WebView (which clips gradient text as white boxes) */
 .canvas .artist-name, .canvas .album-name, .canvas .track-rankings-header {
+  background: linear-gradient(180deg, #ffffff 0%, #d0d0d0 100%);
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0px 0px 15px rgba(255,255,255,0.4)) drop-shadow(0px 5px 10px rgba(0,0,0,0.8));
+  line-height: 1.1;
+  padding-bottom: 0.14em;
+}
+html.is-android .canvas .artist-name,
+html.is-android .canvas .album-name,
+html.is-android .canvas .track-rankings-header {
   color: #f4f4f6;
   background: none;
   -webkit-text-fill-color: initial;
+  filter: none;
   text-shadow: 0px 0px 18px rgba(255,255,255,0.42), 0px 6px 14px rgba(0,0,0,0.85);
-  line-height: 1.1;
-  padding-bottom: 0.12em;
 }
 
 .canvas .artist-name { 
@@ -74,10 +84,14 @@ button, input, select, textarea {
 .panel {
   background: rgba(10, 15, 20, 0.85);
   border-radius: 25px;
-  border: 1px solid rgba(110, 165, 255, 0.28);
-  box-shadow: 0 15px 40px rgba(0,0,0,0.6);
+  box-shadow: inset 0 0 30px rgba(74, 146, 255, 0.25), inset 0 0 10px rgba(255,255,255,0.1), 0 15px 40px rgba(0,0,0,0.6);
   padding: 28px 32px;
   box-sizing: border-box;
+}
+/* iOS WKWebView shifts inset box-shadows asymmetrically inside SVG <foreignObject> */
+html.is-ios .panel {
+  border: 1px solid rgba(110, 165, 255, 0.28);
+  box-shadow: 0 15px 40px rgba(0,0,0,0.6);
 }
 
 .layout-grid { display: grid; grid-template-columns: 620px 320px; grid-template-rows: 640px 100px; gap: 25px; margin-top: 8px; width: 100%; justify-content: center; }
@@ -105,26 +119,29 @@ button, input, select, textarea {
 .g-1 { color: #ff3b3b; }
 .g-skip { color: #bbbbbb; }
 
-/* Export canvas override: solid neon colors + glow (prevents Android WebView background-clip:text boxes in PNG exports) */
-.canvas .g-11,
-.canvas .g-9,
-.canvas .g-7,
-.canvas .g-5,
-.canvas .g-3,
-.canvas .g-1,
-.canvas .g-skip {
+/* Vibrant score tier gradients (matching original rating slide look).
+   Android WebView falls back to solid neon colors to avoid background-clip:text box artifacts in PNG exports. */
+.canvas .g-11 { filter: drop-shadow(0 0 12px rgba(255, 210, 74, 0.65)); }
+html.is-android .canvas .g-11,
+html.is-android .canvas .g-9,
+html.is-android .canvas .g-7,
+html.is-android .canvas .g-5,
+html.is-android .canvas .g-3,
+html.is-android .canvas .g-1,
+html.is-android .canvas .g-skip {
   background: none !important;
   background-clip: border-box !important;
   -webkit-background-clip: border-box !important;
   -webkit-text-fill-color: currentColor !important;
+  filter: none !important;
 }
-.canvas .g-11 { color: #ffcc1a; text-shadow: 0 0 18px rgba(255, 210, 74, 0.55); }
-.canvas .g-9  { color: #41f0ff; text-shadow: 0 0 14px rgba(65, 240, 255, 0.35); }
-.canvas .g-7  { color: #e845ff; text-shadow: 0 0 14px rgba(232, 69, 255, 0.35); }
-.canvas .g-5  { color: #40ff8d; text-shadow: 0 0 12px rgba(64, 255, 141, 0.28); }
-.canvas .g-3  { color: #ff7315; text-shadow: 0 0 12px rgba(255, 115, 21, 0.3); }
-.canvas .g-1  { color: #ff3b3b; }
-.canvas .g-skip { color: #bbbbbb; }
+html.is-android .canvas .g-11 { color: #ffcc1a; text-shadow: 0 0 18px rgba(255, 210, 74, 0.55); }
+html.is-android .canvas .g-9  { color: #41f0ff; text-shadow: 0 0 14px rgba(65, 240, 255, 0.35); }
+html.is-android .canvas .g-7  { color: #e845ff; text-shadow: 0 0 14px rgba(232, 69, 255, 0.35); }
+html.is-android .canvas .g-5  { color: #40ff8d; text-shadow: 0 0 12px rgba(64, 255, 141, 0.28); }
+html.is-android .canvas .g-3  { color: #ff7315; text-shadow: 0 0 12px rgba(255, 115, 21, 0.3); }
+html.is-android .canvas .g-1  { color: #ff3b3b; }
+html.is-android .canvas .g-skip { color: #bbbbbb; }
 
 .album-cover-main { width: 500px; height: 500px; flex-shrink: 0; border-radius: 25px; border: 8px solid white; box-shadow: 0 20px 50px rgba(0,0,0,0.8); margin-bottom: 25px; object-fit: cover; z-index: 2; }
 .album-cover-small { width: 260px; height: 260px; flex-shrink: 0; border-radius: 15px; border: 4px solid white; box-shadow: 0 10px 20px rgba(0,0,0,0.5); object-fit: cover; }
@@ -972,6 +989,104 @@ input[type="color"]::-webkit-color-swatch { border: 1px solid rgba(255,255,255,0
   font-size: 12px;
 }
 
+.app-version-btn {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #71717a;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.app-version-btn:hover { color: #e4e4e7; border-color: rgba(255, 255, 255, 0.2); }
+
+.btn-update-pill {
+  background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+  color: #fff;
+  border: none;
+  border-radius: 999px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 0 18px rgba(99, 102, 241, 0.45);
+}
+
+.update-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.update-modal {
+  width: 100%;
+  max-width: 480px;
+  background: rgba(16, 17, 24, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 22px;
+  padding: 22px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.update-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.update-modal-title {
+  margin: 4px 0 0;
+  font-size: 22px;
+  font-weight: 900;
+}
+
+.update-modal-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+.update-modal-notes {
+  margin: 0;
+  padding: 12px 14px;
+  background: rgba(0, 0, 0, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #e4e4e7;
+}
+
+.update-modal-status {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #93c5fd;
+  word-break: break-word;
+}
+
+.update-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .app-panel {
   width: 100%;
   max-width: 1080px;
@@ -996,7 +1111,9 @@ input[type="color"]::-webkit-color-swatch { border: 1px solid rgba(255,255,255,0
   inset: -80px;
   background-size: cover;
   background-position: center;
-  filter: blur(95px) saturate(1.45) brightness(0.24);
+  filter: blur(85px) saturate(1.45) brightness(0.24);
+  transform: translateZ(0);
+  will-change: transform;
   z-index: 0;
   pointer-events: none;
   opacity: 0.9;

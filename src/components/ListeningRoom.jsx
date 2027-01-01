@@ -37,6 +37,22 @@ function clampScore(val) {
   return Math.min(11, Math.max(1, Math.round(num * 10) / 10));
 }
 
+function safeScore(val, fallback = 5) {
+  const num = parseFloat(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function artworkFallbackHandler(fallbacks) {
+  return (e) => {
+    const img = e.currentTarget;
+    const step = parseInt(img.dataset.fbStep || '0', 10);
+    if (step < fallbacks.length && fallbacks[step]) {
+      img.dataset.fbStep = String(step + 1);
+      img.src = fallbacks[step];
+    }
+  };
+}
+
 const Icons = {
   Play: ({ size = 24 }) => (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -138,7 +154,11 @@ export default function ListeningRoom({
   const tracks = useMemo(() => selectedAlbum.tracks?.items || [], [selectedAlbum.tracks?.items]);
   const albumId = selectedAlbum.id;
   const artistName = selectedAlbum.artists?.[0]?.name || 'Unknown Artist';
-  const coverUrl = selectedAlbum.images?.[0]?.url || '';
+  const coverObj = selectedAlbum.images?.[0] || {};
+  const coverUrl = coverObj.url600 || coverObj.url || '';
+  const coverThumbUrl = coverObj.url400 || coverObj.url100 || coverUrl;
+  const coverFallbacks = [coverObj.url600, coverObj.url100].filter(Boolean);
+  const onCoverError = artworkFallbackHandler(coverFallbacks);
 
   const [selectedTrackId, setSelectedTrackId] = useState(tracks[0]?.id || null);
   const [playingTrackId, setPlayingTrackId] = useState(null);
@@ -165,6 +185,9 @@ export default function ListeningRoom({
   const pendingAutoPlayRef = useRef(null);
   const inFlightRef = useRef(new Set());
   const cachedAudioRef = useRef(cachedAudio);
+  const trackDataRef = useRef(trackData);
+  const downloadErrorsRef = useRef(downloadErrors);
+  const activeAlbumIdRef = useRef(albumId);
   const fallbackAttemptedRef = useRef(new Set());
   const bufferingTimerRef = useRef(null);
 
@@ -179,17 +202,30 @@ export default function ListeningRoom({
     cachedAudioRef.current = cachedAudio;
   }, [cachedAudio]);
 
+  useEffect(() => {
+    trackDataRef.current = trackData;
+  }, [trackData]);
+
+  useEffect(() => {
+    downloadErrorsRef.current = downloadErrors;
+  }, [downloadErrors]);
+
   // Check yt-dlp availability & load existing cached tracks on mount / album change
   useEffect(() => {
     let active = true;
+    activeAlbumIdRef.current = albumId;
     clearBufferingTimer();
     fallbackAttemptedRef.current.clear();
+    inFlightRef.current.clear();
+    pendingAutoPlayRef.current = null;
     setCacheLoaded(false);
     setSelectedTrackId(tracks[0]?.id || null);
     setPlayingTrackId(null);
     setIsPlaying(false);
+    setIsBuffering(false);
     setCurrentTime(0);
     setDuration(0);
+    setDownloadingIds({});
     setDownloadErrors({});
     setMobileTab('now');
 
@@ -385,6 +421,7 @@ export default function ListeningRoom({
               force,
             });
 
+        if (activeAlbumIdRef.current !== albumId) return null;
         setCachedAudio((prev) => ({ ...prev, [trackId]: data }));
 
         if (pendingAutoPlayRef.current === trackId) {
@@ -393,6 +430,7 @@ export default function ListeningRoom({
         }
         return data;
       } catch (err) {
+        if (activeAlbumIdRef.current !== albumId) return null;
         // Fallback to 30s preview if mobile full-stream lookup fails and no customUrl was requested
         if (isTauriApp() && !customUrl && track.preview_url) {
           const fallback = { url: track.preview_url, sourceType: 'preview', videoTitle: '30s preview (stream unavailable)' };
@@ -409,12 +447,14 @@ export default function ListeningRoom({
         }
         return null;
       } finally {
-        inFlightRef.current.delete(trackId);
-        setDownloadingIds((prev) => {
-          const next = { ...prev };
-          delete next[trackId];
-          return next;
-        });
+        if (activeAlbumIdRef.current === albumId) {
+          inFlightRef.current.delete(trackId);
+          setDownloadingIds((prev) => {
+            const next = { ...prev };
+            delete next[trackId];
+            return next;
+          });
+        }
       }
     },
     [albumId, artistName, selectedAlbum.name, setCachedAudio, loadAndPlay, ytdlpStatus.available]
@@ -434,8 +474,8 @@ export default function ListeningRoom({
     const targets = [];
     for (let i = anchorIdx; i < tracks.length && targets.length < 3; i++) {
       const t = tracks[i];
-      if (trackData[t.id]?.excluded) continue;
-      if (!cachedAudioRef.current[t.id] && !inFlightRef.current.has(t.id) && !downloadErrors[t.id]) {
+      if (trackDataRef.current[t.id]?.excluded) continue;
+      if (!cachedAudioRef.current[t.id] && !inFlightRef.current.has(t.id) && !downloadErrorsRef.current[t.id]) {
         targets.push(t);
       }
     }
@@ -445,7 +485,7 @@ export default function ListeningRoom({
     let cancelled = false;
     (async () => {
       for (const t of targets) {
-        if (cancelled) break;
+        if (cancelled || activeAlbumIdRef.current !== albumId) break;
         await downloadTrack(t);
       }
     })();
@@ -453,7 +493,7 @@ export default function ListeningRoom({
     return () => {
       cancelled = true;
     };
-  }, [cacheLoaded, ytdlpStatus.checked, ytdlpStatus.available, playingTrackId, selectedTrackId, tracks, trackData, downloadErrors, downloadTrack]);
+  }, [cacheLoaded, ytdlpStatus.checked, ytdlpStatus.available, albumId, playingTrackId, selectedTrackId, tracks, downloadTrack]);
 
   const stopPlayback = useCallback(() => {
     clearBufferingTimer();
@@ -629,7 +669,7 @@ export default function ListeningRoom({
       style={{ '--tier-accent': activeTier.accent, '--tier-glow': activeTier.glow }}
     >
       {/* Full-bleed ambient album backdrop */}
-      <div className="lr-ambient-bg" style={{ backgroundImage: `url(${coverUrl})` }} aria-hidden="true" />
+      <div className="lr-ambient-bg" style={{ backgroundImage: `url(${coverThumbUrl})` }} aria-hidden="true" />
 
       <audio
         ref={audioRef}
@@ -729,9 +769,9 @@ export default function ListeningRoom({
 
       {/* DESKTOP ALBUM HERO (compact on desktop, hidden on mobile Playing tab for clean Spotify feel) */}
       <div className="lr-hero">
-        <div className="lr-hero-glow" style={{ backgroundImage: `url(${coverUrl})` }} />
+        <div className="lr-hero-glow" style={{ backgroundImage: `url(${coverThumbUrl})` }} />
         <div className="lr-hero-inner">
-          <img src={coverUrl} alt={selectedAlbum.name} className={`lr-hero-cover ${isPlaying ? 'is-vibing' : ''}`} />
+          <img src={coverThumbUrl} onError={onCoverError} alt={selectedAlbum.name} className={`lr-hero-cover ${isPlaying ? 'is-vibing' : ''}`} />
           <div className="lr-hero-info">
             <div className="lr-hero-eyebrow">
               <span>{selectedAlbum.release_date?.substring(0, 4)}</span>
@@ -864,7 +904,7 @@ export default function ListeningRoom({
                       <span className="lr-status-dot" title="In queue" />
                     )}
                     <span className={`lr-track-score ${tier.cls}`}>
-                      {td.excluded ? 'SKIP' : Number(td.score ?? 5).toFixed(1)}
+                      {td.excluded ? 'SKIP' : safeScore(td.score, 5).toFixed(1)}
                     </span>
                   </div>
                 </div>
@@ -889,6 +929,7 @@ export default function ListeningRoom({
                 </div>
                 <img
                   src={coverUrl}
+                  onError={onCoverError}
                   alt={selectedAlbum.name}
                   className={`lr-mobile-now-art ${playingTrackId === activeTrack.id && isPlaying ? 'is-playing' : ''}`}
                 />
@@ -898,7 +939,8 @@ export default function ListeningRoom({
               <div className="lr-review-header">
                 <div className="lr-stage-art-wrap">
                   <img
-                    src={coverUrl}
+                    src={coverThumbUrl}
+                    onError={onCoverError}
                     alt=""
                     className={`lr-stage-art ${playingTrackId === activeTrack.id && isPlaying ? 'is-playing' : ''}`}
                   />
@@ -1069,7 +1111,7 @@ export default function ListeningRoom({
                     <button
                       type="button"
                       className="btn-secondary"
-                      disabled={!customUrlInput.trim() || activeDownloading || !ytdlpStatus.available}
+                      disabled={!customUrlInput.trim() || activeDownloading || (!ytdlpStatus.available && !isTauriApp())}
                       onClick={() => {
                         downloadTrack(activeTrack, { customUrl: customUrlInput.trim(), autoPlayAfter: true });
                         setShowReplacePanel(false);
@@ -1150,7 +1192,7 @@ export default function ListeningRoom({
                   </div>
                   <div className="lr-score-readout">
                     <span className={`lr-score-big ${activeTier.cls}`}>
-                      {activeMeta.excluded ? 'SKIP' : Number(activeMeta.score ?? 5).toFixed(1)}
+                      {activeMeta.excluded ? 'SKIP' : safeScore(activeMeta.score, 5).toFixed(1)}
                     </span>
                     <input
                       type="number"
@@ -1366,7 +1408,7 @@ export default function ListeningRoom({
           tabIndex={0}
           onKeyDown={(e) => e.key === 'Enter' && setMobileTab('now')}
         >
-          <img src={coverUrl} alt="" className="lr-player-thumb" />
+          <img src={coverThumbUrl} onError={onCoverError} alt="" className="lr-player-thumb" />
           <div className="lr-player-meta">
             <div className="lr-player-title">{playingTrack?.name || 'Pick a track'}</div>
             <div className="lr-player-artist">{artistName}</div>

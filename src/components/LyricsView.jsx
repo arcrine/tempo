@@ -60,6 +60,10 @@ async function fetchLyrics({ artist, album, title, durationSec }) {
     synced: parseLrc(result?.syncedLyrics || ''),
     plain: result?.plainLyrics || '',
   };
+  if (lyricsCache.size >= 100) {
+    const firstKey = lyricsCache.keys().next().value;
+    if (firstKey !== undefined) lyricsCache.delete(firstKey);
+  }
   lyricsCache.set(key, normalized);
   return normalized;
 }

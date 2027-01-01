@@ -103,11 +103,18 @@ fn find_track_file(dir: &Path, track_id: &str) -> Option<PathBuf> {
 
 fn remove_track_files(dir: &Path, track_id: &str) {
     if let Ok(entries) = fs::read_dir(dir) {
+        let prefix = format!("{track_id}.");
         for entry in entries.flatten() {
             let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if stem == track_id && is_audio_ext(ext) {
+            let is_temp = name.starts_with(&prefix)
+                && (name.ends_with(".part")
+                    || name.ends_with(".ytdl")
+                    || name.ends_with(".temp")
+                    || name.ends_with(".info.json"));
+            if (stem == track_id && is_audio_ext(ext)) || is_temp {
                 let _ = fs::remove_file(path);
             }
         }
@@ -185,15 +192,64 @@ fn read_and_delete_info_json(dir: &Path, track_id: &str) -> Option<serde_json::V
 
 #[cfg(not(mobile))]
 fn run_ytdlp_command(bin: &Path, args: &[String]) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     let mut cmd = std::process::Command::new(bin);
-    cmd.args(args);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.output()
+
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let timeout = Duration::from_secs(45);
+    let start = Instant::now();
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let stdout = stdout_thread.join().unwrap_or_default();
+            let stderr = stderr_thread.join().unwrap_or_default();
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "yt-dlp timed out after 45 seconds",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -1080,6 +1136,257 @@ fn save_export_pngs_mobile(app: AppHandle, files: Vec<ExportFileInput>) -> Resul
     })
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub has_update: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub notes: String,
+    pub windows_url: Option<String>,
+    pub windows_filename: Option<String>,
+    pub android_url: Option<String>,
+    pub android_filename: Option<String>,
+    pub ios_url: Option<String>,
+    pub ios_filename: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> (u64, u64, u64) {
+    let clean = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let base = clean.split('-').next().unwrap_or(clean);
+    let mut parts = base.split('.').filter_map(|p| p.parse::<u64>().ok());
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn is_allowed_update_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://github.com/arcrine/tempo/")
+}
+
+#[tauri::command]
+async fn check_for_update() -> Result<UpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let client = build_http_client(12)?;
+    let resp = client
+        .get("https://api.github.com/repos/arcrine/tempo/releases/latest")
+        .header("User-Agent", format!("tempo/{current_version}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not check updates: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub returned HTTP {}", resp.status()));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid release metadata: {e}"))?;
+
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let latest_version = tag.trim_start_matches('v').trim_start_matches('V').to_string();
+    let has_update = parse_semver(&latest_version) > parse_semver(&current_version);
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/arcrine/tempo/releases/latest")
+        .to_string();
+    let notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut windows_url = None;
+    let mut windows_filename = None;
+    let mut android_url = None;
+    let mut android_filename = None;
+    let mut ios_url = None;
+    let mut ios_filename = None;
+
+    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+        for asset in assets {
+            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            let dl = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if dl.is_empty() || !is_allowed_update_url(dl) {
+                continue;
+            }
+            if lower.ends_with("-setup.exe") || (windows_url.is_none() && lower.ends_with(".msi")) {
+                windows_url = Some(dl.to_string());
+                windows_filename = Some(name.to_string());
+            } else if lower.ends_with(".apk") && android_url.is_none() {
+                android_url = Some(dl.to_string());
+                android_filename = Some(name.to_string());
+            } else if lower.ends_with(".ipa") && ios_url.is_none() {
+                ios_url = Some(dl.to_string());
+                ios_filename = Some(name.to_string());
+            }
+        }
+    }
+
+    Ok(UpdateInfo {
+        has_update,
+        current_version,
+        latest_version,
+        release_url,
+        notes,
+        windows_url,
+        windows_filename,
+        android_url,
+        android_filename,
+        ios_url,
+        ios_filename,
+    })
+}
+
+#[tauri::command]
+async fn install_windows_update(app: AppHandle, url: String, filename: String) -> Result<String, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, url, filename);
+        return Err("Windows auto-install is only available on Windows.".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if !is_allowed_update_url(&url) {
+            return Err("Update URL is not permitted.".into());
+        }
+        let safe_name = sanitize_filename(&filename);
+        let lower = safe_name.to_ascii_lowercase();
+        if !(lower.ends_with(".exe") || lower.ends_with(".msi")) {
+            return Err("Unsupported Windows installer type.".into());
+        }
+
+        let client = build_http_client(120)?;
+        let resp = client
+            .get(url.trim())
+            .header("User-Agent", format!("tempo/{}", env!("CARGO_PKG_VERSION")))
+            .send()
+            .await
+            .map_err(|e| format!("Update download failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Download failed (HTTP {})", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading update bytes: {e}"))?;
+        if bytes.len() < 100_000 {
+            return Err("Downloaded installer looks incomplete.".into());
+        }
+
+        let dir = std::env::temp_dir().join("tempo-updates");
+        fs::create_dir_all(&dir).map_err(|e| format!("Could not create temp dir: {e}"))?;
+        let installer_path = dir.join(&safe_name);
+        fs::write(&installer_path, &bytes).map_err(|e| format!("Could not save installer: {e}"))?;
+
+        let launch = if lower.ends_with(".msi") {
+            std::process::Command::new("msiexec")
+                .arg("/i")
+                .arg(&installer_path)
+                .spawn()
+        } else {
+            std::process::Command::new(&installer_path).spawn()
+        };
+        launch.map_err(|e| format!("Could not launch installer: {e}"))?;
+
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            app_clone.exit(0);
+        });
+
+        Ok(installer_path.to_string_lossy().to_string())
+    }
+}
+
+#[tauri::command]
+async fn download_android_update(app: AppHandle, url: String, filename: String) -> Result<MobileExportResult, String> {
+    if !is_allowed_update_url(&url) {
+        return Err("Update URL is not permitted.".into());
+    }
+    let safe_name = sanitize_filename(&filename);
+    if !safe_name.to_ascii_lowercase().ends_with(".apk") {
+        return Err("Expected an .apk update file.".into());
+    }
+
+    let client = build_http_client(120)?;
+    let resp = client
+        .get(url.trim())
+        .header("User-Agent", format!("tempo/{}", env!("CARGO_PKG_VERSION")))
+        .send()
+        .await
+        .map_err(|e| format!("APK download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download failed (HTTP {})", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading APK bytes: {e}"))?;
+    if bytes.len() < 100_000 {
+        return Err("Downloaded APK looks incomplete.".into());
+    }
+
+    let base = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().document_dir())
+        .or_else(|_| app.path().app_cache_dir())
+        .map_err(|e| format!("Could not resolve Downloads folder: {e}"))?;
+    let target_dir = base.join("tempo");
+    fs::create_dir_all(&target_dir).map_err(|e| format!("Could not create folder: {e}"))?;
+    let apk_path = target_dir.join(&safe_name);
+    fs::write(&apk_path, &bytes).map_err(|e| format!("Could not save APK: {e}"))?;
+
+    Ok(MobileExportResult {
+        saved: 1,
+        folder: apk_path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !is_allowed_update_url(&url) {
+        return Err("URL not permitted.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url.trim()])
+            .spawn()
+            .map_err(|e| format!("Could not open browser: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url.trim())
+            .spawn()
+            .map_err(|e| format!("Could not open browser: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err("Open this URL from the link button instead.".into())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1095,6 +1402,10 @@ pub fn run() {
             http_get_json,
             save_export_pngs,
             save_export_pngs_mobile,
+            check_for_update,
+            install_windows_update,
+            download_android_update,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tempo");
