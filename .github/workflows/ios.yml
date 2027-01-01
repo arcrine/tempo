@@ -33,6 +33,36 @@ jobs:
           fi
           npx tauri icon app-icon.png
 
+      - name: Build Rust static library for iOS (arm64)
+        run: |
+          set -eo pipefail
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export TAURI_IOS_PROJECT_PATH="$PWD/src-tauri/gen/apple"
+          export TAURI_IOS_APP_NAME="tempo"
+          cargo build --manifest-path src-tauri/Cargo.toml --lib --target aarch64-apple-ios --release --features tauri/custom-protocol
+          mkdir -p src-tauri/gen/apple/Externals/arm64/release
+          cp src-tauri/target/aarch64-apple-ios/release/libtempo_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a
+          ls -lh src-tauri/gen/apple/Externals/arm64/release/libapp.a
+
+      - name: Disable Tauri xcode-script phase (libapp.a already prebuilt)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          pbxproj = next(pathlib.Path("src-tauri/gen/apple").glob("*.xcodeproj/project.pbxproj"))
+          text = pbxproj.read_text()
+          new_text, count = re.subn(
+              r'shellScript = "(?:\\.|[^"\\])*xcode-script(?:\\.|[^"\\])*";',
+              'shellScript = "echo \\"Skipping xcode-script (libapp.a prebuilt)\\"\\n";',
+              text,
+          )
+          if count == 0:
+              matches = re.findall(r'shellScript = "(?:\\.|[^"\\])*";', text)
+              raise SystemExit(f"Could not find xcode-script phase in {pbxproj}. Found scripts: {matches}")
+          pbxproj.write_text(new_text)
+          print(f"Patched {count} script phase(s) in {pbxproj}")
+          PY
+
       - name: Build unsigned iOS app via xcodebuild
         run: |
           set -eo pipefail
