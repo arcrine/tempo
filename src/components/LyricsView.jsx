@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { fetchJsonWithFallback } from '../lib/audioBackend';
 
 const lyricsCache = new Map();
 
@@ -36,10 +37,7 @@ async function fetchLyrics({ artist, album, title, durationSec }) {
 
   let result = null;
   try {
-    const exactRes = await fetch(`https://lrclib.net/api/get?${params.toString()}`);
-    if (exactRes.ok) {
-      result = await exactRes.json();
-    }
+    result = await fetchJsonWithFallback(`https://lrclib.net/api/get?${params.toString()}`);
   } catch {
     // fallback below
   }
@@ -47,13 +45,10 @@ async function fetchLyrics({ artist, album, title, durationSec }) {
   if (!result || (!result.syncedLyrics && !result.plainLyrics && !result.instrumental)) {
     try {
       const q = new URLSearchParams({ q: `${artist} ${title}` });
-      const searchRes = await fetch(`https://lrclib.net/api/search?${q.toString()}`);
-      if (searchRes.ok) {
-        const list = await searchRes.json();
-        if (Array.isArray(list) && list.length > 0) {
-          const withSynced = list.find((item) => item.syncedLyrics);
-          result = withSynced || list[0];
-        }
+      const list = await fetchJsonWithFallback(`https://lrclib.net/api/search?${q.toString()}`);
+      if (Array.isArray(list) && list.length > 0) {
+        const withSynced = list.find((item) => item.syncedLyrics);
+        result = withSynced || list[0];
       }
     } catch {
       // handled as not found

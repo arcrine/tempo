@@ -26,11 +26,12 @@ jobs:
       - name: Build frontend
         run: npm run build
 
-      - name: Initialize Tauri iOS project
+      - name: Initialize Tauri iOS project & apply icons
         run: |
           if [ ! -d "src-tauri/gen/apple" ]; then
             npx tauri ios init --ci
           fi
+          npx tauri icon app-icon.png
 
       - name: Build unsigned iOS app via xcodebuild
         run: |

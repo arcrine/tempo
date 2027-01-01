@@ -2,7 +2,7 @@ import { useEffect, useState, useRef } from 'react';
 import { toPng } from 'html-to-image';
 import ListeningRoom from './components/ListeningRoom';
 import GradientBackground from './components/GradientBackground';
-import { clearAlbumAudioCache, saveExportPngs } from './lib/audioBackend';
+import { clearAlbumAudioCache, fetchJsonWithFallback, saveExportPngs } from './lib/audioBackend';
 import './App.css';
 
 function toHiResArtwork(url) {
@@ -135,8 +135,9 @@ function App() {
     if (!term) return;
     setIsLoading(true);
     try {
-      const response = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=album&limit=12`);
-      const data = await response.json();
+      const data = await fetchJsonWithFallback(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=album&limit=12`
+      );
       const mapped = (data.results || []).map(item => ({
         id: String(item.collectionId),
         name: item.collectionName,
@@ -149,7 +150,7 @@ function App() {
       setAlbums(mapped);
     } catch (error) {
       console.error(error);
-      alert("Error searching albums.");
+      alert(`Error searching albums: ${error?.message || String(error)}`);
     } finally {
       setIsLoading(false);
     }
@@ -158,8 +159,9 @@ function App() {
   const getAlbumDetails = async (albumId) => {
     try {
       setAlbums([]); setIsLoading(true);
-      const res = await fetch(`https://itunes.apple.com/lookup?id=${encodeURIComponent(albumId)}&entity=song`);
-      const data = await res.json();
+      const data = await fetchJsonWithFallback(
+        `https://itunes.apple.com/lookup?id=${encodeURIComponent(albumId)}&entity=song`
+      );
       const results = data.results || [];
       const albumInfo = results.find(r => r.wrapperType === 'collection') || results[0];
       const songItems = results
@@ -201,7 +203,7 @@ function App() {
       });
       setTrackData(initialTrackData);
       setAppPhase("listen");
-    } catch (error) { console.error(error); alert("Error loading album."); } 
+    } catch (error) { console.error(error); alert(`Error loading album: ${error?.message || String(error)}`); } 
     finally { setIsLoading(false); }
   };
 

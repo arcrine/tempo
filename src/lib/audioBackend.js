@@ -4,6 +4,25 @@ export function isTauriApp() {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
 
+/**
+ * Fetches JSON via standard fetch(), falling back to Rust reqwest (webpki-root-certs)
+ * inside Tauri if the WebView fetch throws (e.g. Android/iOS emulator/TLS quirks).
+ */
+export async function fetchJsonWithFallback(url) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.json();
+  } catch (webErr) {
+    if (isTauriApp()) {
+      return await invoke('http_get_json', { url });
+    }
+    throw webErr;
+  }
+}
+
 function hydrateTauriTrack(track) {
   if (!track) return track;
   if (track.streamUrl && !track.url) {

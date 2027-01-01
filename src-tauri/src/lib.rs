@@ -1025,6 +1025,29 @@ pub struct MobileExportResult {
 }
 
 #[tauri::command]
+async fn http_get_json(url: String) -> Result<serde_json::Value, String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://itunes.apple.com/")
+        || trimmed.starts_with("https://lrclib.net/"))
+    {
+        return Err("URL host not permitted".into());
+    }
+    let client = build_http_client(15)?;
+    let resp = client
+        .get(trimmed)
+        .header("User-Agent", "tempo/0.1.0")
+        .send()
+        .await
+        .map_err(|e| format!("Network request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Server returned HTTP {}", resp.status()));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Invalid JSON response: {e}"))
+}
+
+#[tauri::command]
 fn save_export_pngs(folder: String, files: Vec<ExportFileInput>) -> Result<usize, String> {
     let target = PathBuf::from(&folder);
     fs::create_dir_all(&target).map_err(|e| format!("Could not open target folder: {e}"))?;
@@ -1069,6 +1092,7 @@ pub fn run() {
             cache_stream_to_file,
             save_local_track,
             clear_album_cache,
+            http_get_json,
             save_export_pngs,
             save_export_pngs_mobile,
         ])
