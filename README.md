@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./tempo-readme-logo.png" alt="tempo logo" width="220" />
+  <img src="./tempo-readme-logo.png" alt="tempo logo" width="880" />
 </p>
 
 <p align="center">
