@@ -4,7 +4,7 @@ export function isTauriApp() {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
 
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.1.1';
 
 /**
  * Fetches JSON via standard fetch() with timeout, falling back to Rust reqwest

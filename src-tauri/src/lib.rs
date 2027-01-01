@@ -1091,7 +1091,7 @@ async fn http_get_json(url: String) -> Result<serde_json::Value, String> {
     let client = build_http_client(15)?;
     let resp = client
         .get(trimmed)
-        .header("User-Agent", "tempo/0.1.0")
+        .header("User-Agent", format!("tempo/{}", env!("CARGO_PKG_VERSION")))
         .send()
         .await
         .map_err(|e| format!("Network request failed: {e}"))?;
