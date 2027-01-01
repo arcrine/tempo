@@ -497,7 +497,9 @@ export default function ListeningRoom({
 
   const playingTrack = tracks.find((t) => t.id === playingTrackId) || activeTrack;
   const cachedCount = tracks.filter((t) => !!cachedAudio[t.id] || (!ytdlpStatus.available && !!t.preview_url)).length;
-  const isMobilePlatform = ytdlpStatus.platform === 'mobile';
+  const isMobilePlatform =
+    ytdlpStatus.platform === 'mobile' ||
+    (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
   const downloadingCount = Object.keys(downloadingIds).length;
   const isAnyDownloading = downloadingCount > 0;
   const cacheProgressPct = tracks.length > 0 ? Math.round((cachedCount / tracks.length) * 100) : 0;
@@ -945,7 +947,7 @@ export default function ListeningRoom({
                     >
                       <Icons.Upload /> Upload Local File
                     </button>
-                    {ytdlpStatus.available && (
+                    {ytdlpStatus.available && !isMobilePlatform && (
                       <button
                         type="button"
                         className="btn-secondary"

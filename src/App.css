@@ -81,7 +81,7 @@ button, input, select, textarea {
 .track-thought { font-size: 0.55em; color: #cccccc; font-weight: 600; text-transform: none; font-style: italic; line-height: 1.2; margin-top: 2px; }
 .track-icons { font-size: 1.4em; filter: drop-shadow(0 0 5px rgba(0,0,0,0.5)); white-space: nowrap; margin-left: 10px; display: flex; align-items: center; }
 
-/* Vibrant score tier colors (no filter on clipped text so Android WebView renders cleanly) */
+/* Vibrant score tier colors for app UI */
 .g-11, .g-9, .g-7, .g-5, .g-3, .g-1, .g-skip { padding: 0.1em 0; display: inline-block; }
 
 .g-11 { color: #ffd820; background: linear-gradient(90deg, #ffba00 0%, #ffd820 100%); background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
@@ -91,6 +91,27 @@ button, input, select, textarea {
 .g-3 { color: #ffa800; background: linear-gradient(90deg, #ff0000 0%, #ffa800 100%); background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
 .g-1 { color: #ff3b3b; }
 .g-skip { color: #bbbbbb; }
+
+/* Export canvas override: solid neon colors + glow (prevents Android WebView background-clip:text boxes in PNG exports) */
+.canvas .g-11,
+.canvas .g-9,
+.canvas .g-7,
+.canvas .g-5,
+.canvas .g-3,
+.canvas .g-1,
+.canvas .g-skip {
+  background: none !important;
+  background-clip: border-box !important;
+  -webkit-background-clip: border-box !important;
+  -webkit-text-fill-color: currentColor !important;
+}
+.canvas .g-11 { color: #ffcc1a; text-shadow: 0 0 18px rgba(255, 210, 74, 0.55); }
+.canvas .g-9  { color: #41f0ff; text-shadow: 0 0 14px rgba(65, 240, 255, 0.35); }
+.canvas .g-7  { color: #e845ff; text-shadow: 0 0 14px rgba(232, 69, 255, 0.35); }
+.canvas .g-5  { color: #40ff8d; text-shadow: 0 0 12px rgba(64, 255, 141, 0.28); }
+.canvas .g-3  { color: #ff7315; text-shadow: 0 0 12px rgba(255, 115, 21, 0.3); }
+.canvas .g-1  { color: #ff3b3b; }
+.canvas .g-skip { color: #bbbbbb; }
 
 .album-cover-main { width: 500px; height: 500px; flex-shrink: 0; border-radius: 25px; border: 8px solid white; box-shadow: 0 20px 50px rgba(0,0,0,0.8); margin-bottom: 25px; object-fit: cover; z-index: 2; }
 .album-cover-small { width: 260px; height: 260px; flex-shrink: 0; border-radius: 15px; border: 4px solid white; box-shadow: 0 10px 20px rgba(0,0,0,0.5); object-fit: cover; }
