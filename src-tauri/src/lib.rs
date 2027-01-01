@@ -541,9 +541,16 @@ async fn resolve_piped_stream(
 ) -> Result<TrackCacheInfo, String> {
     let base = "https://pipedapi.ducks.party";
     let query = format!("{artist} {title}").trim().to_string();
+    let encoded_query: String = query
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
     let search_json: serde_json::Value = client
-        .get(format!("{base}/search"))
-        .query(&[("q", query.as_str()), ("filter", "music_songs")])
+        .get(format!("{base}/search?q={encoded_query}&filter=music_songs"))
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -846,6 +853,7 @@ async fn download_track(
         let info = TrackCacheInfo {
             file: saved_path.file_name().unwrap_or_default().to_string_lossy().to_string(),
             file_path: saved_path.to_string_lossy().to_string(),
+            stream_url: String::new(),
             source_type: source_type.into(),
             source_url,
             video_title,
@@ -891,6 +899,7 @@ fn save_local_track(
     let info = TrackCacheInfo {
         file: saved_name,
         file_path: full_path.to_string_lossy().to_string(),
+        stream_url: String::new(),
         source_type: "local".into(),
         source_url: String::new(),
         video_title: filename,
