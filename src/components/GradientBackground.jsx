@@ -73,6 +73,7 @@ export default function GradientBackground({
   const canvasRef = useRef(null);
   const imageRef = useRef(null);
   const [loadedSrc, setLoadedSrc] = useState(null);
+  const [bgDataUrl, setBgDataUrl] = useState(null);
   const [fallbackForSrc, setFallbackForSrc] = useState(null);
   const useFallback = fallbackForSrc === imageUrl;
 
@@ -99,11 +100,12 @@ export default function GradientBackground({
     };
   }, [imageUrl]);
 
-  // Render blurred + brightness/contrast + gradient map + stylized effect into canvas
+  // Render blurred + brightness/contrast + gradient map + stylized effect into an offscreen canvas
+  // and bake it into a static PNG dataUrl <img> so html-to-image captures identical pixels on EVERY slide.
   useEffect(() => {
     if (useFallback || !imageRef.current || loadedSrc !== imageUrl) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const canvas = canvasRef.current || document.createElement('canvas');
+    canvasRef.current = canvas;
 
     const workSize = 270;
     const outSize = 1080;
@@ -262,6 +264,7 @@ export default function GradientBackground({
         }
         outCtx.restore();
       }
+      setBgDataUrl(canvas.toDataURL('image/png'));
     } catch {
       setFallbackForSrc(imageUrl);
     }
@@ -293,12 +296,17 @@ export default function GradientBackground({
     );
   }
 
+  if (!bgDataUrl) {
+    return <div className="bg-blur-canvas" aria-hidden="true" style={{ background: '#09090b' }} />;
+  }
+
   return (
-    <canvas
-      ref={canvasRef}
+    <img
+      src={bgDataUrl}
       className="bg-blur-canvas"
       width={1080}
       height={1080}
+      alt=""
       aria-hidden="true"
     />
   );

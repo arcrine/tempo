@@ -28,6 +28,20 @@ export async function resolveMobileStream(payload) {
   return hydrateTauriTrack(result);
 }
 
+export async function cacheStreamToFile(payload) {
+  if (!isTauriApp()) {
+    throw new Error('Stream cache is only available inside the app.');
+  }
+  const result = await invoke('cache_stream_to_file', {
+    albumId: String(payload.albumId || ''),
+    trackId: String(payload.trackId || ''),
+    url: payload.url || '',
+    videoTitle: payload.videoTitle || null,
+    sourceUrl: payload.sourceUrl || null,
+  });
+  return hydrateTauriTrack(result);
+}
+
 export async function getYtDlpStatus() {
   if (isTauriApp()) {
     try {

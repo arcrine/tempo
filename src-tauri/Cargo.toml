@@ -2,6 +2,7 @@
 name = "tempo"
 version = "0.1.0"
 description = "Album review, ranking, and slide generator"
+authors = ["arcrine"]
 edition = "2021"
 
 [lib]
@@ -18,3 +19,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+webpki-root-certs = "1"

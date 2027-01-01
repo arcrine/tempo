@@ -6,6 +6,7 @@ import {
   getAlbumCache,
   downloadTrackAudio,
   resolveMobileStream,
+  cacheStreamToFile,
   uploadLocalTrackAudio,
 } from '../lib/audioBackend';
 
@@ -164,6 +165,15 @@ export default function ListeningRoom({
   const pendingAutoPlayRef = useRef(null);
   const inFlightRef = useRef(new Set());
   const cachedAudioRef = useRef(cachedAudio);
+  const fallbackAttemptedRef = useRef(new Set());
+  const bufferingTimerRef = useRef(null);
+
+  const clearBufferingTimer = useCallback(() => {
+    if (bufferingTimerRef.current) {
+      clearTimeout(bufferingTimerRef.current);
+      bufferingTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     cachedAudioRef.current = cachedAudio;
@@ -172,6 +182,8 @@ export default function ListeningRoom({
   // Check yt-dlp availability & load existing cached tracks on mount / album change
   useEffect(() => {
     let active = true;
+    clearBufferingTimer();
+    fallbackAttemptedRef.current.clear();
     setCacheLoaded(false);
     setSelectedTrackId(tracks[0]?.id || null);
     setPlayingTrackId(null);
@@ -204,6 +216,7 @@ export default function ListeningRoom({
 
     return () => {
       active = false;
+      clearBufferingTimer();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [albumId]);
@@ -219,9 +232,78 @@ export default function ListeningRoom({
     setCustomUrlInput('');
   }, [selectedTrackId]);
 
+  const fallbackToCachedFileOrPreview = useCallback(
+    async (trackId, reason) => {
+      clearBufferingTimer();
+      const track = tracks.find((t) => t.id === trackId);
+      const current = cachedAudioRef.current[trackId];
+
+      // Prevent infinite retry loops
+      if (fallbackAttemptedRef.current.has(trackId)) {
+        setIsBuffering(false);
+        setIsPlaying(false);
+        setDownloadErrors((prev) => ({ ...prev, [trackId]: reason || 'Audio playback failed.' }));
+        return;
+      }
+      fallbackAttemptedRef.current.add(trackId);
+
+      // Step 1: if direct stream URL stalled/failed on mobile WebView, download it in Rust and play locally
+      if (isTauriApp() && current?.streamUrl && current.sourceType !== 'stream-cached') {
+        setIsBuffering(true);
+        setDownloadErrors((prev) => ({ ...prev, [trackId]: 'Buffering full track locally...' }));
+        try {
+          const cached = await cacheStreamToFile({
+            albumId,
+            trackId,
+            url: current.streamUrl,
+            videoTitle: current.videoTitle,
+            sourceUrl: current.sourceUrl,
+          });
+          setCachedAudio((prev) => ({ ...prev, [trackId]: cached }));
+          setDownloadErrors((prev) => {
+            const next = { ...prev };
+            delete next[trackId];
+            return next;
+          });
+          const audio = audioRef.current;
+          if (audio) {
+            audio.src = cached.url;
+            audio.dataset.trackUrl = cached.url;
+            await audio.play().catch(() => {});
+          }
+          return;
+        } catch (err) {
+          setDownloadErrors((prev) => ({ ...prev, [trackId]: err?.message || 'Could not cache track.' }));
+        }
+      }
+
+      // Step 2: fall back to 30s preview so user always gets audio feedback
+      if (track?.preview_url && current?.url !== track.preview_url) {
+        const previewObj = { url: track.preview_url, sourceType: 'preview', videoTitle: '30s preview' };
+        setCachedAudio((prev) => ({ ...prev, [trackId]: previewObj }));
+        const audio = audioRef.current;
+        if (audio) {
+          audio.src = track.preview_url;
+          audio.dataset.trackUrl = track.preview_url;
+          audio.play().catch(() => {
+            setIsBuffering(false);
+            setIsPlaying(false);
+          });
+        }
+        return;
+      }
+
+      setIsBuffering(false);
+      setIsPlaying(false);
+      setDownloadErrors((prev) => ({ ...prev, [trackId]: reason || 'Audio playback failed.' }));
+    },
+    [albumId, tracks, setCachedAudio, clearBufferingTimer]
+  );
+
   const loadAndPlay = useCallback((trackId, url) => {
     const audio = audioRef.current;
     if (!audio || !url) return;
+    clearBufferingTimer();
     setPlayingTrackId(trackId);
     setSelectedTrackId(trackId);
     if (audio.dataset.trackUrl !== url) {
@@ -231,17 +313,32 @@ export default function ListeningRoom({
       setDuration(0);
     }
     setIsBuffering(true);
+
+    // 10s watchdog so mobile WebView never spins endlessly
+    bufferingTimerRef.current = setTimeout(() => {
+      if (audio.paused || audio.readyState < 2) {
+        fallbackToCachedFileOrPreview(trackId, 'Stream timed out.');
+      }
+    }, 10_000);
+
     audio
       .play()
       .then(() => {
+        clearBufferingTimer();
         setIsPlaying(true);
         setIsBuffering(false);
       })
-      .catch(() => {
+      .catch((err) => {
+        clearBufferingTimer();
         setIsPlaying(false);
         setIsBuffering(false);
+        if (err?.name === 'NotAllowedError') {
+          setDownloadErrors((prev) => ({ ...prev, [trackId]: 'Ready — tap Play to start audio.' }));
+        } else {
+          fallbackToCachedFileOrPreview(trackId, err?.message || 'Could not start playback.');
+        }
       });
-  }, []);
+  }, [clearBufferingTimer, fallbackToCachedFileOrPreview]);
 
   const isMobilePlatform =
     ytdlpStatus.platform === 'mobile' ||
@@ -359,6 +456,7 @@ export default function ListeningRoom({
   }, [cacheLoaded, ytdlpStatus.checked, ytdlpStatus.available, playingTrackId, selectedTrackId, tracks, trackData, downloadErrors, downloadTrack]);
 
   const stopPlayback = useCallback(() => {
+    clearBufferingTimer();
     const audio = audioRef.current;
     pendingAutoPlayRef.current = null;
     if (audio) {
@@ -372,7 +470,7 @@ export default function ListeningRoom({
     setCurrentTime(0);
     setDuration(0);
     setPlayingTrackId(null);
-  }, []);
+  }, [clearBufferingTimer]);
 
   const handleTrackPlayToggle = useCallback(
     async (track) => {
@@ -539,16 +637,34 @@ export default function ListeningRoom({
         onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
         onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
         onWaiting={() => setIsBuffering(true)}
-        onCanPlay={() => setIsBuffering(false)}
+        onCanPlay={() => {
+          clearBufferingTimer();
+          setIsBuffering(false);
+        }}
         onPlaying={() => {
+          clearBufferingTimer();
           setIsPlaying(true);
           setIsBuffering(false);
         }}
         onPause={() => setIsPlaying(false)}
         onEnded={handleEnded}
-        onError={() => {
-          setIsPlaying(false);
-          setIsBuffering(false);
+        onError={(e) => {
+          const code = e.currentTarget?.error?.code;
+          const reason =
+            code === 2
+              ? 'Network error loading audio stream.'
+              : code === 3
+                ? 'Audio decode error.'
+                : code === 4
+                  ? 'Audio format/source not supported.'
+                  : 'Audio failed to load.';
+          if (playingTrackId) {
+            fallbackToCachedFileOrPreview(playingTrackId, reason);
+          } else {
+            clearBufferingTimer();
+            setIsPlaying(false);
+            setIsBuffering(false);
+          }
         }}
       />
 
@@ -1229,9 +1345,11 @@ export default function ListeningRoom({
           </div>
 
           <div className="lr-finish-row">
-            <span className="lr-muted-sm lr-shortcuts-hint">
-              <kbd>Space</kbd> play/pause · <kbd>←</kbd>/<kbd>→</kbd> seek · <kbd>Shift</kbd>+<kbd>←</kbd>/<kbd>→</kbd> track
-            </span>
+            {!isMobilePlatform ? (
+              <span className="lr-muted-sm lr-shortcuts-hint">
+                <kbd>Space</kbd> play/pause · <kbd>←</kbd>/<kbd>→</kbd> seek · <kbd>Shift</kbd>+<kbd>←</kbd>/<kbd>→</kbd> track
+              </span>
+            ) : <span />}
             <button type="button" onClick={onStartRanking} className="btn-primary lr-lock-btn">
               Rank tracks →
             </button>

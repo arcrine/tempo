@@ -355,32 +355,68 @@ function App() {
     return () => window.removeEventListener('resize', updateScale);
   }, [appPhase]);
 
-  // MATH-BASED AUTO SCALER
+  // Consistent math-based auto scaler (measures actual inner box height and keeps multi-page slides matched)
+  const runTrackAutoScaler = () => {
+    const panels = Array.from(document.querySelectorAll('.panel-tracks'));
+    if (panels.length === 0) return;
+
+    const groups = { slide2: [], slide4: [] };
+    for (const panel of panels) {
+      if (panel.dataset.panelType === 'slide4') groups.slide4.push(panel);
+      else groups.slide2.push(panel);
+    }
+
+    for (const list of Object.values(groups)) {
+      if (list.length === 0) continue;
+      const maxCount = Math.max(...list.map(p => p.querySelectorAll('.track').length), 1);
+      const isSlide4 = list[0].dataset.panelType === 'slide4';
+      let fontSize = isSlide4
+        ? Math.min(38, Math.max(16, (620 / maxCount) * 0.72))
+        : Math.min(32, Math.max(15, (560 / maxCount) * 0.76));
+      let gap = Math.min(isSlide4 ? 18 : 16, Math.max(4, 150 / maxCount));
+
+      // Apply candidate size to every panel in this group and shrink until ALL fit cleanly
+      const apply = () => {
+        for (const panel of list) {
+          panel.style.gap = `${gap}px`;
+          panel.querySelectorAll('.track').forEach(track => {
+            track.style.fontSize = `${fontSize}px`;
+          });
+        }
+      };
+
+      const fitsAll = () => {
+        for (const panel of list) {
+          if (panel.offsetParent === null) continue; // hidden slide
+          const cs = getComputedStyle(panel);
+          const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+          const maxInner = panel.clientHeight - padY;
+          const tracks = Array.from(panel.querySelectorAll('.track'));
+          const totalH =
+            tracks.reduce((sum, t) => sum + t.getBoundingClientRect().height, 0) +
+            Math.max(0, tracks.length - 1) * gap;
+          if (maxInner > 0 && totalH > maxInner + 1) return false;
+        }
+        return true;
+      };
+
+      apply();
+      let safety = 0;
+      while (!fitsAll() && fontSize > 10 && safety < 100) {
+        fontSize -= 0.5;
+        if (gap > 2) gap -= 0.25;
+        apply();
+        safety++;
+      }
+    }
+  };
+
   useEffect(() => {
     if (appPhase === "export") {
-      setTimeout(() => {
-        document.querySelectorAll('.panel-tracks').forEach(panel => {
-          const tracks = panel.querySelectorAll('.track');
-          if (tracks.length === 0) return;
-          
-          let fontSize = Math.min(32, Math.max(14, (580 / tracks.length) * 0.8));
-          let gap = Math.min(12, Math.max(2, (150 / tracks.length)));
-          
-          tracks.forEach(track => { track.style.fontSize = `${fontSize}px`; });
-          panel.style.gap = `${gap}px`;
-          
-          let safety = 0;
-          while (panel.scrollHeight > 640 && fontSize > 8 && safety < 100) {
-            fontSize -= 0.5;
-            if (gap > 0) gap -= 0.5;
-            tracks.forEach(track => { track.style.fontSize = `${fontSize}px`; });
-            panel.style.gap = `${gap}px`;
-            safety++;
-          }
-        });
-      }, 50);
+      const id = setTimeout(runTrackAutoScaler, 40);
+      return () => clearTimeout(id);
     }
-  }, [appPhase, activeSlide]);
+  }, [appPhase, activeSlide, canvasFont, selectedAlbum, rankedTracks]);
 
   const getScoreClass = (score, excluded) => {
     if (excluded) return "g-skip";
@@ -411,8 +447,20 @@ function App() {
 
   const captureCurrentCanvas = async () => {
     const node = document.getElementById('reviewCanvas');
+    // Ensure background <img> and cover images have fully decoded before snapshotting
+    const imgs = Array.from(node.querySelectorAll('img'));
+    await Promise.all(
+      imgs.map((img) => {
+        if (img.complete && img.naturalWidth > 0) return Promise.resolve();
+        return new Promise((resolve) => {
+          img.addEventListener('load', resolve, { once: true });
+          img.addEventListener('error', resolve, { once: true });
+          setTimeout(resolve, 1500);
+        });
+      })
+    );
     return toPng(node, {
-      cacheBust: true,
+      cacheBust: false,
       pixelRatio: 2,
       width: 1080,
       height: 1080,
@@ -451,8 +499,9 @@ function App() {
         const slide = slideKeys[i];
         setExportProgressText(`Rendering ${i + 1}/${slideKeys.length}...`);
         setActiveSlide(slide.id);
-        // Wait for React render + auto-scaler layout settle + canvas paint
-        await new Promise((r) => setTimeout(r, 180));
+        // Wait for React render, run auto-scaler explicitly, wait 2 frames for layout + paint
+        await new Promise((r) => setTimeout(r, 90));
+        runTrackAutoScaler();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const dataUrl = await captureCurrentCanvas();
         collected.push({ filename: `${safeName}-Slide${slide.label}.png`, dataUrl });
@@ -884,7 +933,7 @@ function App() {
                   <h1 className="album-name">{selectedAlbum.name}</h1>
                   
                   <div className="layout-grid">
-                    <div className="panel panel-tracks">
+                    <div className="panel panel-tracks" data-panel-type="slide2">
                       {chunk.map(track => {
                         const finalTrack = rankedTracks.find(t => t.id === track.id);
                         const isExcluded = trackData[track.id]?.excluded;
@@ -977,8 +1026,8 @@ function App() {
                   <h1 className="track-rankings-header">TRACK RANKINGS</h1>
                   <p className="metadata" style={{ marginBottom: '5px' }}>Best to Worst</p>
                   
-                  <div className="layout-grid" style={{ gridTemplateColumns: '800px', gridTemplateRows: '720px' }}>
-                    <div className="panel panel-tracks" style={{ gridColumn: 1, padding: '40px' }}>
+                  <div className="layout-grid" style={{ gridTemplateColumns: '860px', gridTemplateRows: '740px' }}>
+                    <div className="panel panel-tracks" data-panel-type="slide4" style={{ gridColumn: 1, height: '740px', padding: '34px 46px' }}>
                       {chunk.map((track) => {
                         const colorClass = getScoreClass(track.finalScore, false);
                         return (

@@ -626,6 +626,18 @@ async fn resolve_piped_stream(
     })
 }
 
+fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|c| reqwest::Certificate::from_der(c.as_ref()).ok())
+        .collect();
+    reqwest::Client::builder()
+        .tls_certs_only(certs)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| format!("Failed building HTTP client: {e}"))
+}
+
 #[tauri::command]
 async fn resolve_mobile_stream(
     artist: String,
@@ -633,10 +645,7 @@ async fn resolve_mobile_stream(
     duration_ms: Option<u64>,
     custom_url: Option<String>,
 ) -> Result<TrackCacheInfo, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_http_client(10)?;
 
     match resolve_innertube_stream(&client, &artist, &title, duration_ms, custom_url.as_deref()).await {
         Ok(info) => Ok(info),
@@ -649,6 +658,91 @@ async fn resolve_mobile_stream(
                 .map_err(|second_err| format!("{first_err} | fallback: {second_err}"))
         }
     }
+}
+
+/// Downloads a resolved remote audio stream URL directly into app cache via Rust
+/// (bypasses mobile WebView cross-origin / User-Agent / DASH buffering issues).
+#[tauri::command]
+async fn cache_stream_to_file(
+    app: AppHandle,
+    album_id: String,
+    track_id: String,
+    url: String,
+    video_title: Option<String>,
+    source_url: Option<String>,
+) -> Result<TrackCacheInfo, String> {
+    if !is_safe_id(&album_id) || !is_safe_id(&track_id) {
+        return Err("Invalid albumId or trackId".into());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Invalid stream URL".into());
+    }
+
+    let client = build_http_client(45)?;
+    let resp = client
+        .get(&url)
+        .header(
+            "User-Agent",
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        )
+        .send()
+        .await
+        .map_err(|e| format!("Stream download failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Stream server returned HTTP {}", resp.status()));
+    }
+
+    let ext = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| {
+            if ct.contains("webm") {
+                "webm"
+            } else if ct.contains("mpeg") {
+                "mp3"
+            } else if ct.contains("ogg") {
+                "ogg"
+            } else {
+                "m4a"
+            }
+        })
+        .unwrap_or("m4a");
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading stream bytes: {e}"))?;
+
+    if bytes.is_empty() {
+        return Err("Downloaded stream was empty".into());
+    }
+
+    let dir = album_dir(&app, &album_id)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    remove_track_files(&dir, &track_id);
+
+    let saved_name = format!("{track_id}.{ext}");
+    let full_path = dir.join(&saved_name);
+    fs::write(&full_path, &bytes).map_err(|e| e.to_string())?;
+
+    let info = TrackCacheInfo {
+        file: saved_name,
+        file_path: full_path.to_string_lossy().to_string(),
+        stream_url: String::new(),
+        source_type: "stream-cached".into(),
+        source_url: source_url.unwrap_or_default(),
+        video_title: video_title.unwrap_or_default(),
+        uploader: String::new(),
+        duration: None,
+        size: Some(bytes.len() as u64),
+    };
+
+    let mut meta = read_meta(&dir);
+    meta.insert(track_id, info.clone());
+    write_meta(&dir, &meta)?;
+    Ok(info)
 }
 
 #[tauri::command]
@@ -972,6 +1066,7 @@ pub fn run() {
             get_album_cache,
             download_track,
             resolve_mobile_stream,
+            cache_stream_to_file,
             save_local_track,
             clear_album_cache,
             save_export_pngs,
