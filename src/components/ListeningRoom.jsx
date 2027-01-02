@@ -150,6 +150,7 @@ export default function ListeningRoom({
   cachedAudio,
   setCachedAudio,
   onStartRanking,
+  onPresenceChange,
 }) {
   const tracks = useMemo(() => selectedAlbum.tracks?.items || [], [selectedAlbum.tracks?.items]);
   const albumId = selectedAlbum.id;
@@ -663,6 +664,33 @@ export default function ListeningRoom({
   const activeTrackCount = tracks.filter((t) => !trackData[t.id]?.excluded).length;
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
+  // Report playback state changes to parent for Discord Rich Presence (coalesced, no per-tick spam)
+  const lastSeekReportRef = useRef(0);
+  useEffect(() => {
+    if (!onPresenceChange) return;
+    const t = playingTrack || activeTrack;
+    onPresenceChange({
+      trackName: t?.name || selectedAlbum.name,
+      isPlaying,
+      currentTime: audioRef.current?.currentTime || 0,
+      duration: duration || (t?.duration_ms || 0) / 1000,
+    });
+  }, [onPresenceChange, playingTrack, activeTrack, isPlaying, duration, selectedAlbum.name]);
+
+  const reportSeek = useCallback((sec) => {
+    if (!onPresenceChange || !isPlaying) return;
+    const now = Date.now();
+    if (now - lastSeekReportRef.current < 800) return;
+    lastSeekReportRef.current = now;
+    const t = playingTrack || activeTrack;
+    onPresenceChange({
+      trackName: t?.name || selectedAlbum.name,
+      isPlaying: true,
+      currentTime: sec,
+      duration: duration || (t?.duration_ms || 0) / 1000,
+    });
+  }, [onPresenceChange, isPlaying, playingTrack, activeTrack, duration, selectedAlbum.name]);
+
   return (
     <div
       className={`listening-room mobile-tab-${mobileTab}`}
@@ -991,6 +1019,7 @@ export default function ListeningRoom({
                         const val = parseFloat(e.target.value);
                         setCurrentTime(val);
                         if (audioRef.current) audioRef.current.currentTime = val;
+                        reportSeek(val);
                       }}
                       disabled={!duration}
                       className="lr-seek-input"
@@ -1469,6 +1498,7 @@ export default function ListeningRoom({
                   const val = parseFloat(e.target.value);
                   setCurrentTime(val);
                   if (audioRef.current) audioRef.current.currentTime = val;
+                  reportSeek(val);
                 }}
                 disabled={!duration}
                 className="lr-seek-input"

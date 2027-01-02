@@ -1,3 +1,5 @@
+mod discord_rpc;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1387,6 +1389,11 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn set_discord_presence(activity: Option<discord_rpc::DiscordActivityInput>) {
+    discord_rpc::set_activity(activity);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1406,7 +1413,13 @@ pub fn run() {
             install_windows_update,
             download_android_update,
             open_external_url,
+            set_discord_presence,
         ])
+        .on_window_event(|_window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                discord_rpc::set_activity(None);
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running tempo");
 }

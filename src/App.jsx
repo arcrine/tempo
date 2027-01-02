@@ -12,6 +12,7 @@ import {
   installWindowsUpdate,
   downloadAndroidUpdate,
   openExternalUrl,
+  setDiscordPresence,
 } from './lib/audioBackend';
 import './App.css';
 
@@ -25,6 +26,58 @@ function makeArtworkSizes(rawUrl) {
     url400: swap(400),
     url100,
   };
+}
+
+/**
+ * Deterministic replayable merge sort so matchoffs support instant Undo / Go Back
+ * with zero dangling promises or race conditions.
+ */
+function stepMergeSort(tracks, choices) {
+  let cursor = 0;
+  let pending = null;
+
+  const merge = (left, right) => {
+    const result = [];
+    let i = 0;
+    let j = 0;
+    while (i < left.length && j < right.length) {
+      if (pending) return null;
+      const a = left[i];
+      const b = right[j];
+      if (cursor >= choices.length) {
+        pending = { a, b, matchupNumber: cursor + 1 };
+        return null;
+      }
+      const pick = choices[cursor++];
+      if (pick === 'a') {
+        result.push(a);
+        i++;
+      } else {
+        result.push(b);
+        j++;
+      }
+    }
+    return result.concat(left.slice(i)).concat(right.slice(j));
+  };
+
+  const sort = (arr) => {
+    if (pending || arr.length <= 1) return arr;
+    const mid = Math.floor(arr.length / 2);
+    const left = sort(arr.slice(0, mid));
+    if (pending) return null;
+    const right = sort(arr.slice(mid));
+    if (pending) return null;
+    return merge(left, right);
+  };
+
+  const sorted = sort(tracks);
+  if (pending) return { done: false, pair: pending, matchupNumber: pending.matchupNumber };
+  return { done: true, sorted };
+}
+
+function estimateMatchups(n) {
+  if (n <= 1) return 0;
+  return Math.max(n - 1, Math.round(n * Math.log2(n) - n + 1));
 }
 
 function artworkFallback(fallbacks) {
@@ -116,10 +169,13 @@ function App() {
   const [appPhase, setAppPhase] = useState("search");
 
   const [currentPair, setCurrentPair] = useState(null);
+  const [rankerTracks, setRankerTracks] = useState([]);
+  const [rankerChoices, setRankerChoices] = useState([]);
   const [matchupCount, setMatchupCount] = useState(0);
   const [rankedTracks, setRankedTracks] = useState([]);
   const [albumAverage, setAlbumAverage] = useState(0);
   const [audioPreview, setAudioPreview] = useState(null);
+  const [discordTrackState, setDiscordTrackState] = useState(null);
   const audioRef = useRef(new Audio());
   const searchReqIdRef = useRef(0);
   const albumReqIdRef = useRef(0);
@@ -163,6 +219,9 @@ function App() {
     audioRef.current.pause();
     setAudioPreview(null);
     setCurrentPair(null);
+    setRankerTracks([]);
+    setRankerChoices([]);
+    setDiscordTrackState(null);
     setIsLoading(false);
     if (selectedAlbum?.id) {
       cleanupAlbumAudio(selectedAlbum.id);
@@ -172,6 +231,88 @@ function App() {
     setInlinedCover({ url: '', dataUrl: '' });
     setSelectedAlbum(null); setAlbums([]); setAppPhase("search"); setSearchKey(""); setScratchpad(""); setActiveSlide('1');
   };
+
+  // Sync Discord Rich Presence cleanly across app phases (desktop only; no-op on mobile)
+  useEffect(() => {
+    const cover = selectedAlbum?.images?.[0]?.url600 || selectedAlbum?.images?.[0]?.url100 || '';
+    const artist = selectedAlbum?.artists?.[0]?.name || '';
+    const album = selectedAlbum?.name || '';
+
+    if (appPhase === 'search' || !selectedAlbum) {
+      setDiscordPresence({
+        details: 'Browsing albums',
+        state: 'In Search',
+        largeImage: 'app-icon',
+        largeText: 'tempo',
+        smallImage: 'app-icon',
+        smallText: 'tempo',
+        activityType: 2,
+      });
+      return;
+    }
+
+    if (appPhase === 'listen') {
+      const nowPlaying = discordTrackState;
+      const trackName = nowPlaying?.trackName || selectedAlbum.tracks?.items?.[0]?.name || album;
+      const isPlaying = Boolean(nowPlaying?.isPlaying);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const elapsed = Math.max(0, Math.floor(nowPlaying?.currentTime || 0));
+      const dur = Math.max(0, Math.floor(nowPlaying?.duration || 0));
+      const activity = {
+        details: trackName,
+        state: isPlaying ? `${artist} • ${album}` : `Paused — ${artist}`,
+        largeImage: cover || 'app-icon',
+        largeText: album,
+        smallImage: 'app-icon',
+        smallText: 'tempo',
+        activityType: 2,
+      };
+      if (isPlaying && dur > elapsed) {
+        activity.startTimestamp = nowSec - elapsed;
+        activity.endTimestamp = nowSec - elapsed + dur;
+      }
+      setDiscordPresence(activity);
+      return;
+    }
+
+    if (appPhase === 'ranker') {
+      setDiscordPresence({
+        details: 'Ranking tracks',
+        state: `${artist} • Matchup ${matchupCount || 1}`,
+        largeImage: cover || 'app-icon',
+        largeText: album,
+        smallImage: 'app-icon',
+        smallText: 'tempo',
+        activityType: 2,
+      });
+      return;
+    }
+
+    if (appPhase === 'results') {
+      setDiscordPresence({
+        details: `${album} — ${albumAverage}/10`,
+        state: `Reviewing scores • ${artist}`,
+        largeImage: cover || 'app-icon',
+        largeText: album,
+        smallImage: 'app-icon',
+        smallText: 'tempo',
+        activityType: 2,
+      });
+      return;
+    }
+
+    if (appPhase === 'export') {
+      setDiscordPresence({
+        details: 'Designing review slides',
+        state: `${artist} • ${album}`,
+        largeImage: cover || 'app-icon',
+        largeText: album,
+        smallImage: 'app-icon',
+        smallText: 'tempo',
+        activityType: 2,
+      });
+    }
+  }, [appPhase, selectedAlbum, discordTrackState, matchupCount, albumAverage]);
 
   // Check GitHub Releases quietly once on startup inside the native app
   useEffect(() => {
@@ -357,6 +498,48 @@ function App() {
     setCustomColors(prev => prev.map((c, i) => (i === index ? newColor : c)));
   };
 
+  const finalizeRanking = (sorted) => {
+    const allScores = sorted.map(t => t.originalScore).sort((a, b) => b - a);
+    let totalScore = 0;
+    const reconciledTracks = sorted.map((track, index) => {
+      const finalScore = allScores[index];
+      totalScore += finalScore;
+      return { ...track, finalScore, rank: index + 1 };
+    });
+
+    audioRef.current.pause();
+    setAudioPreview(null);
+    setCurrentPair(null);
+    setRankedTracks(reconciledTracks);
+    setAlbumAverage(reconciledTracks.length > 0 ? (totalScore / reconciledTracks.length).toFixed(1) : '0.0');
+    setAppPhase("results");
+  };
+
+  const applyRankerChoices = (tracksList, nextChoices) => {
+    const step = stepMergeSort(tracksList, nextChoices);
+    setRankerChoices(nextChoices);
+    if (step.done) {
+      finalizeRanking(step.sorted);
+    } else {
+      setMatchupCount(step.matchupNumber);
+      setCurrentPair(step.pair);
+    }
+  };
+
+  const handleMatchupPick = (pick) => {
+    if (!currentPair || rankerTracks.length === 0) return;
+    audioRef.current.pause();
+    setAudioPreview(null);
+    applyRankerChoices(rankerTracks, [...rankerChoices, pick]);
+  };
+
+  const handleMatchupUndo = () => {
+    if (rankerChoices.length === 0 || rankerTracks.length === 0) return;
+    audioRef.current.pause();
+    setAudioPreview(null);
+    applyRankerChoices(rankerTracks, rankerChoices.slice(0, -1));
+  };
+
   const startRanking = async () => {
     const activeTracks = Object.keys(trackData)
       .filter(id => !trackData[id].excluded)
@@ -379,6 +562,9 @@ function App() {
 
     const sessionId = ++rankingSessionRef.current;
     setMatchupCount(0);
+    setRankerTracks([]);
+    setRankerChoices([]);
+    setCurrentPair(null);
     setAppPhase("ranker");
     setIsLoading(true);
 
@@ -409,42 +595,8 @@ function App() {
 
     if (sessionId !== rankingSessionRef.current) return;
     setIsLoading(false);
-
-    const getPreference = (a, b) => new Promise(resolve => {
-      if (sessionId !== rankingSessionRef.current) return resolve(a);
-      setMatchupCount(prev => prev + 1);
-      setCurrentPair({ a, b, resolve });
-    });
-    const merge = async (left, right) => {
-      let result = []; let i = 0, j = 0;
-      while (i < left.length && j < right.length) {
-        if (sessionId !== rankingSessionRef.current) return result;
-        const winner = await getPreference(left[i], right[j]);
-        if (winner.id === left[i].id) { result.push(left[i]); i++; } else { result.push(right[j]); j++; }
-      }
-      return result.concat(left.slice(i)).concat(right.slice(j));
-    };
-    const mergeSort = async (arr) => {
-      if (arr.length <= 1 || sessionId !== rankingSessionRef.current) return arr;
-      const mid = Math.floor(arr.length / 2);
-      return await merge(await mergeSort(arr.slice(0, mid)), await mergeSort(arr.slice(mid)));
-    };
-
-    const sorted = await mergeSort(activeTracks);
-    if (sessionId !== rankingSessionRef.current) return;
-
-    const allScores = sorted.map(t => t.originalScore).sort((a, b) => b - a);
-    let totalScore = 0;
-    const reconciledTracks = sorted.map((track, index) => {
-      const finalScore = allScores[index];
-      totalScore += finalScore;
-      return { ...track, finalScore, rank: index + 1 };
-    });
-
-    setCurrentPair(null);
-    setRankedTracks(reconciledTracks);
-    setAlbumAverage(reconciledTracks.length > 0 ? (totalScore / reconciledTracks.length).toFixed(1) : '0.0');
-    setAppPhase("results");
+    setRankerTracks(activeTracks);
+    applyRankerChoices(activeTracks, []);
   };
 
   const handleFinalScoreChange = (index, newScore) => {
@@ -556,20 +708,23 @@ function App() {
           const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
           const maxInner = panel.clientHeight - padY;
           const tracks = Array.from(panel.querySelectorAll('.track'));
+          // Use offsetHeight (unscaled CSS px), NOT getBoundingClientRect().height (which is shrunk by canvasScale!)
           const totalH =
-            tracks.reduce((sum, t) => sum + t.getBoundingClientRect().height, 0) +
+            tracks.reduce((sum, t) => sum + t.offsetHeight, 0) +
             Math.max(0, tracks.length - 1) * g;
-          if (maxInner > 0 && totalH > maxInner + 1) return false;
+          if (maxInner > 0 && (totalH > maxInner - 2 || panel.scrollHeight > panel.clientHeight + 1)) {
+            return false;
+          }
         }
         return true;
       };
 
       let g = apply(maxFont);
       if (!fitsAll(g)) {
-        let lo = 10;
+        let lo = 8;
         let hi = maxFont;
         let best = lo;
-        for (let iter = 0; iter < 8; iter++) {
+        for (let iter = 0; iter < 10; iter++) {
           const mid = (lo + hi) / 2;
           g = apply(mid);
           if (fitsAll(g)) {
@@ -579,7 +734,7 @@ function App() {
             hi = mid;
           }
         }
-        apply(best);
+        apply(Math.max(8, Math.floor(best * 2) / 2));
       }
     }
   };
@@ -973,6 +1128,7 @@ function App() {
           cachedAudio={cachedAudio}
           setCachedAudio={setCachedAudio}
           onStartRanking={startRanking}
+          onPresenceChange={setDiscordTrackState}
         />
       )}
 
@@ -984,12 +1140,14 @@ function App() {
           <div className="ranker-header">
             <span className="ranker-meta">
               {selectedAlbum?.name} · Matchup {matchupCount}
+              {rankerTracks.length > 1 ? ` of ~${estimateMatchups(rankerTracks.length)}` : ''}
             </span>
             <h1 className="ranker-title">Pick one</h1>
           </div>
 
           <div className="vs-grid">
             {[currentPair.a, currentPair.b].map((track, idx) => {
+              const pickKey = idx === 0 ? 'a' : 'b';
               const isPreviewPlaying = audioPreview === track.preview_url && !!track.preview_url;
               const scoreCls = getScoreClass(track.originalScore, false);
               return (
@@ -999,17 +1157,11 @@ function App() {
                     className={`vs-card ${isPreviewPlaying ? 'is-playing' : ''}`}
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
-                      audioRef.current.pause();
-                      setAudioPreview(null);
-                      currentPair.resolve(track);
-                    }}
+                    onClick={() => handleMatchupPick(pickKey)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        audioRef.current.pause();
-                        setAudioPreview(null);
-                        currentPair.resolve(track);
+                        handleMatchupPick(pickKey);
                       }
                     }}
                   >
@@ -1053,6 +1205,17 @@ function App() {
                 </div>
               );
             })}
+          </div>
+
+          <div className="ranker-footer">
+            <button
+              type="button"
+              className="btn-secondary ranker-back-btn"
+              disabled={rankerChoices.length === 0}
+              onClick={handleMatchupUndo}
+            >
+              ← Made a mistake?
+            </button>
           </div>
         </div>
       )}

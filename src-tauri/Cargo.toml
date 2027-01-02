@@ -1,6 +1,6 @@
 [package]
 name = "tempo"
-version = "0.1.1"
+version = "0.1.2"
 description = "Album review, ranking, and slide generator"
 authors = ["arcrine"]
 edition = "2021"

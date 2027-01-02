@@ -4,7 +4,7 @@ export function isTauriApp() {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
 
-export const APP_VERSION = '0.1.1';
+export const APP_VERSION = '0.1.2';
 
 /**
  * Fetches JSON via standard fetch() with timeout, falling back to Rust reqwest
@@ -65,6 +65,11 @@ export async function openExternalUrl(url) {
   }
   window.open(url, '_blank', 'noopener,noreferrer');
   return true;
+}
+
+export function setDiscordPresence(activity) {
+  if (!isTauriApp() || isMobileDevice()) return;
+  invoke('set_discord_presence', { activity: activity || null }).catch(() => {});
 }
 
 function hydrateTauriTrack(track) {
